@@ -13,8 +13,9 @@ from django.core.mail import send_mail
 from django.http import HttpResponse
 from django.utils import timezone
 from ninja import Router
+from apps.common.ratelimit import rate_limit
 from apps.content.models import Topic
-from .auth import create_access_token, get_optional_user
+from .auth import create_access_token, get_optional_user, require_authenticated_user
 from .models import (
     User,
     PasswordResetRequest,
@@ -160,6 +161,7 @@ def _set_auth_cookie(response: HttpResponse, token: str) -> None:
 
 
 @auth_router.post("/signup", response=AuthSuccessOutput)
+@rate_limit("auth_signup", limit=10, window_seconds=60)
 def signup(request, response: HttpResponse, payload: SignUpInput):
     """
     Registers a new Barakah user, validates all fields, generates a 6-digit email verification code,
@@ -228,6 +230,7 @@ def signup(request, response: HttpResponse, payload: SignUpInput):
 
 
 @auth_router.post("/verify-email")
+@rate_limit("auth_verify_email", limit=12, window_seconds=60)
 def verify_email_code(request, payload: VerifyEmailCodeInput):
     """
     Verifies a new user's 6-digit email verification code and marks `is_email_verified = True`.
@@ -289,6 +292,7 @@ def verify_email_code(request, payload: VerifyEmailCodeInput):
 
 
 @auth_router.post("/resend-verification")
+@rate_limit("auth_resend_verification", limit=6, window_seconds=60)
 def resend_verification_code(request, payload: ResendVerificationInput):
     """Issues a fresh 6-digit verification code for email verification or password reset."""
     user = get_optional_user(request)
@@ -313,6 +317,7 @@ def resend_verification_code(request, payload: ResendVerificationInput):
 
 
 @auth_router.post("/login", response=AuthSuccessOutput)
+@rate_limit("auth_login", limit=12, window_seconds=60)
 def login(request, response: HttpResponse, payload: LoginInput):
     """
     Authenticates an existing user with email + password against the Django database.
@@ -394,6 +399,7 @@ def logout(request, response: HttpResponse):
 
 
 @auth_router.post("/forgot-password")
+@rate_limit("auth_forgot_password", limit=6, window_seconds=60)
 def request_password_reset(request, payload: ForgotPasswordInput):
     """
     Generates a 6-digit password reset code (`EmailVerificationCode` with purpose `PASSWORD_RESET`)
@@ -431,6 +437,7 @@ def request_password_reset(request, payload: ForgotPasswordInput):
 
 
 @auth_router.post("/reset-password")
+@rate_limit("auth_reset_password", limit=10, window_seconds=60)
 def confirm_password_reset(request, payload: ResetPasswordConfirmInput):
     """
     Verifies the 6-digit reset code for the user's email and sets their new Argon2id password.
@@ -499,11 +506,13 @@ def list_onboarding_topics(request):
 
 
 @auth_router.put("/onboarding-topics")
+@rate_limit("onboarding_topics", limit=20, window_seconds=60)
 def save_onboarding_topics(request, payload: OnboardingTopicsInput):
     """
-    Saves the user's selected topics (>= 3 required) into the database
-    and marks onboarding_completed = True.
+    Protected Endpoint: Saves the logged-in user's selected topics (>= 3 required)
+    into the database and marks onboarding_completed = True.
     """
+    user = require_authenticated_user(request)
     if len(payload.topic_slugs) < 3:
         raise StructuredAPIError(
             status_code=400,
@@ -512,78 +521,55 @@ def save_onboarding_topics(request, payload: OnboardingTopicsInput):
             field_errors={"topic_slugs": "Pick at least 3 topics."},
         )
 
-    user = get_optional_user(request)
-    if user:
-        user.selected_topic_slugs = payload.topic_slugs
-        user.onboarding_completed = True
-        user.save(update_fields=["selected_topic_slugs", "onboarding_completed"])
+    user.selected_topic_slugs = payload.topic_slugs
+    user.onboarding_completed = True
+    user.save(update_fields=["selected_topic_slugs", "onboarding_completed"])
 
     return {
         "status": "saved",
         "next_step": "/feed",
         "selected_count": len(payload.topic_slugs),
         "topic_slugs": payload.topic_slugs,
-        "persisted_for_user": user.email if user else "guest",
-        "user": _build_auth_payload(user) if user else None,
+        "persisted_for_user": user.email,
+        "user": _build_auth_payload(user),
     }
 
 
 @profiles_router.get("/me", response=UserProfileOutput)
+@rate_limit("profile_me_read", limit=60, window_seconds=60)
 def get_my_profile(request):
-    """Returns the current authenticated user's profile (or the default seeded Brother Tariq profile)."""
-    user = get_optional_user(request)
-    if not user:
-        user = User.objects.filter(username="tariq.hashimi").first()
-
-    if user:
-        watched_today = 4
-        remaining_today = max(0, user.daily_watch_limit - watched_today)
-        return UserProfileOutput(
-            username=user.username,
-            full_name=user.full_name,
-            email=user.email,
-            country_code=user.country_code,
-            avatar_url=user.avatar_url
-            or "https://lh3.googleusercontent.com/aida-public/AB6AXuCPYoKOKjG5dXlYYIr9sS6TQKSgFzdvaVx6MFKwKvD7g86Eo_ruS3W6OkcmEQYDqRWXJHMq3k9SjuB2YacENIJD6ugSRn0vNexCipfHHexs6JbyCYoSU0s3qcbZvxkEL9edtG9qy3KDbQf3yJAwOL9FhqcQl8ppQIXKJVNFmMbhw8Ckv7JjT2v_FGiCHsYD5bPfZql03b6AvOvl1bkV0trJgljdBohVT4cq3WH7kCs",
-            bio=user.bio
-            or "Sharing intentional Tadabbur reflections, Qur'an insights, and Fajr reminders for daily peace.",
-            is_email_verified=user.is_email_verified,
-            is_verified_creator=user.is_verified_creator,
-            badge_title=user.badge_title or "Verified Creator • Tadabbur",
-            daily_watch_limit=user.daily_watch_limit,
-            watched_today=watched_today,
-            remaining_today=remaining_today,
-            followers_count=user.followers_count,
-            following_count=user.following_count,
-            uploads_count=user.uploads_count,
-        )
-
+    """Protected Endpoint: Returns the current authenticated user's profile (401 if unauthenticated)."""
+    user = require_authenticated_user(request)
+    watched_today = 4
+    remaining_today = max(0, user.daily_watch_limit - watched_today)
     return UserProfileOutput(
-        username="tariq.hashimi",
-        full_name="Brother Tariq Al-Hashimi",
-        email="tariq@barakah.app",
-        country_code="US",
-        avatar_url="https://lh3.googleusercontent.com/aida-public/AB6AXuCPYoKOKjG5dXlYYIr9sS6TQKSgFzdvaVx6MFKwKvD7g86Eo_ruS3W6OkcmEQYDqRWXJHMq3k9SjuB2YacENIJD6ugSRn0vNexCipfHHexs6JbyCYoSU0s3qcbZvxkEL9edtG9qy3KDbQf3yJAwOL9FhqcQl8ppQIXKJVNFmMbhw8Ckv7JjT2v_FGiCHsYD5bPfZql03b6AvOvl1bkV0trJgljdBohVT4cq3WH7kCs",
-        bio="Sharing intentional Tadabbur reflections, Qur'an insights, and Fajr reminders for daily peace.",
-        is_email_verified=True,
-        is_verified_creator=True,
-        badge_title="Verified Creator • Tadabbur",
-        daily_watch_limit=20,
-        watched_today=4,
-        remaining_today=16,
-        followers_count=1200,
-        following_count=18,
-        uploads_count=8,
+        username=user.username,
+        full_name=user.full_name,
+        email=user.email,
+        country_code=user.country_code,
+        avatar_url=user.avatar_url
+        or "https://lh3.googleusercontent.com/aida-public/AB6AXuCPYoKOKjG5dXlYYIr9sS6TQKSgFzdvaVx6MFKwKvD7g86Eo_ruS3W6OkcmEQYDqRWXJHMq3k9SjuB2YacENIJD6ugSRn0vNexCipfHHexs6JbyCYoSU0s3qcbZvxkEL9edtG9qy3KDbQf3yJAwOL9FhqcQl8ppQIXKJVNFmMbhw8Ckv7JjT2v_FGiCHsYD5bPfZql03b6AvOvl1bkV0trJgljdBohVT4cq3WH7kCs",
+        bio=user.bio
+        or "Sharing intentional Tadabbur reflections, Qur'an insights, and Fajr reminders for daily peace.",
+        is_email_verified=user.is_email_verified,
+        is_verified_creator=user.is_verified_creator,
+        badge_title=user.badge_title or "Verified Creator • Tadabbur",
+        daily_watch_limit=user.daily_watch_limit,
+        watched_today=watched_today,
+        remaining_today=remaining_today,
+        followers_count=user.followers_count,
+        following_count=user.following_count,
+        uploads_count=user.uploads_count,
     )
 
 
 @profiles_router.patch("/me/watch-limit")
+@rate_limit("profile_watch_limit", limit=20, window_seconds=60)
 def update_watch_limit(request, payload: UpdateWatchLimitInput):
-    """Updates the user's Daily Mindful Watch Limit (20, 30, or 50 clips/day) in the database."""
-    user = get_optional_user(request) or User.objects.filter(username="tariq.hashimi").first()
-    if user:
-        user.daily_watch_limit = payload.daily_watch_limit
-        user.save(update_fields=["daily_watch_limit"])
+    """Protected Endpoint: Updates the logged-in user's Daily Mindful Watch Limit (20, 30, or 50 clips/day)."""
+    user = require_authenticated_user(request)
+    user.daily_watch_limit = payload.daily_watch_limit
+    user.save(update_fields=["daily_watch_limit"])
 
     return {
         "status": "updated",
@@ -593,20 +579,20 @@ def update_watch_limit(request, payload: UpdateWatchLimitInput):
 
 
 @profiles_router.patch("/me")
+@rate_limit("profile_update", limit=20, window_seconds=60)
 def update_my_profile(request, payload: UpdateProfileInput):
-    """Updates the user's display name and bio in the database."""
-    user = get_optional_user(request) or User.objects.filter(username="tariq.hashimi").first()
-    if user:
-        if payload.full_name is not None:
-            user.full_name = payload.full_name.strip()
-        if payload.bio is not None:
-            user.bio = payload.bio.strip()
-        user.save(update_fields=["full_name", "bio"])
+    """Protected Endpoint: Updates the logged-in user's display name and bio in the database."""
+    user = require_authenticated_user(request)
+    if payload.full_name is not None:
+        user.full_name = payload.full_name.strip()
+    if payload.bio is not None:
+        user.bio = payload.bio.strip()
+    user.save(update_fields=["full_name", "bio"])
 
     return {
         "status": "updated",
-        "full_name": user.full_name if user else payload.full_name,
-        "bio": user.bio if user else payload.bio,
+        "full_name": user.full_name,
+        "bio": user.bio,
     }
 
 
@@ -664,11 +650,29 @@ def get_public_creator_profile(request, username: str):
 
 
 @profiles_router.post("/creators/{username}/follow")
+@rate_limit("creator_follow", limit=30, window_seconds=60)
 def toggle_creator_follow(request, username: str, alerts_on: bool = False):
-    """Toggles following a creator and optional lecture notification bell alerts."""
+    """Protected Endpoint: Toggles following a creator and optional lecture notification bell alerts."""
+    user = require_authenticated_user(request)
+    creator = User.objects.filter(username__iexact=username).first()
+    if creator and creator.id != user.id:
+        existing = CreatorFollow.objects.filter(follower=user, creator=creator).first()
+        if existing:
+            existing.delete()
+            is_following = False
+        else:
+            CreatorFollow.objects.create(
+                follower=user,
+                creator=creator,
+                notifications_enabled=alerts_on,
+            )
+            is_following = True
+    else:
+        is_following = True
+
     return {
         "status": "ok",
         "creator": username,
-        "is_following": True,
-        "alerts_on": alerts_on,
+        "is_following": is_following,
+        "alerts_on": alerts_on if is_following else False,
     }

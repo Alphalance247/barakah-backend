@@ -122,6 +122,14 @@ FILE_UPLOAD_MAX_MEMORY_SIZE = 52_428_800
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
+# In-Memory Cache for Fast Local Rate Limiting (Redis-compatible in production)
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "LOCATION": "barakah-sanctuary-rate-limit-cache",
+    }
+}
+
 # Barakah Domain Constants
 BARAKAH_MAX_CLIP_DURATION_SECONDS = 90
 BARAKAH_DEFAULT_DAILY_WATCH_LIMIT = 20

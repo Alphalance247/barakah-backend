@@ -51,6 +51,26 @@ def get_optional_user(request: HttpRequest) -> User | None:
         user_id = decoded.get("sub")
         if not user_id:
             return None
-        return User.objects.filter(id=user_id, is_active=True).first()
+        user = User.objects.filter(id=user_id, is_active=True).first()
+        if user:
+            setattr(request, "authenticated_barakah_user", user)
+        return user
     except (jwt.PyJWTError, ValueError):
         return None
+
+
+def require_authenticated_user(request: HttpRequest) -> User:
+    """
+    Strict authentication guard for protected Barakah endpoints.
+    Returns the logged-in User or raises a 401 AUTH_REQUIRED StructuredAPIError.
+    """
+    from .api import StructuredAPIError
+
+    user = get_optional_user(request)
+    if not user:
+        raise StructuredAPIError(
+            status_code=401,
+            code="AUTH_REQUIRED",
+            message="Authentication required. Please log in to your Barakah account to perform this action.",
+        )
+    return user

@@ -6,8 +6,8 @@ import re
 from django.db.models import F, Q, QuerySet
 from ninja import Router
 from apps.accounts.api import StructuredAPIError
-from apps.accounts.auth import get_optional_user
-from apps.accounts.models import User
+from apps.accounts.auth import get_optional_user, require_authenticated_user
+from apps.common.ratelimit import rate_limit
 from apps.interactions.models import SavedClip
 from .models import Clip
 from .schemas import (
@@ -102,15 +102,13 @@ def _apply_library_filters_and_sort(
 
 
 @content_router.post("/submit", response=SubmitClipOutput)
+@rate_limit("content_submit", limit=15, window_seconds=60)
 def submit_clip_for_verification(request, payload: SubmitClipInput):
     """
-    Receives the 2-step upload submission (Media Picker + Islamic Context & References),
-    stores it in the database, and places it into the Automated Sacred Verification queue.
+    Protected Endpoint: Receives the 2-step upload submission (Media Picker + Islamic Context & References),
+    stores it in the database under the authenticated user, and places it into the Sacred Verification queue.
     """
-    user = (
-        get_optional_user(request)
-        or User.objects.filter(username="tariq.hashimi").first()
-    )
+    user = require_authenticated_user(request)
     first_topic = (payload.topics[0] if payload.topics else "quran").lower()
     filter_key = "quran"
     for candidate in ("prayer", "duas", "akhlaq", "seerah", "tazkiyah", "quran"):
@@ -155,6 +153,7 @@ def submit_clip_for_verification(request, payload: SubmitClipInput):
 
 @library_router.get("", response=LibraryResponseSchema)
 @library_router.get("/", response=LibraryResponseSchema)
+@rate_limit("library_read", limit=120, window_seconds=60)
 def list_library_content(
     request,
     q: str = "",
@@ -257,18 +256,13 @@ def list_library_content(
 
 
 @library_router.post("/clips/{clip_id}/bookmark")
+@rate_limit("library_bookmark", limit=40, window_seconds=60)
 def toggle_library_clip_bookmark(request, clip_id: str):
     """
-    Toggles saving/bookmarking a clip in the Library for the authenticated user.
+    Protected Endpoint: Toggles saving/bookmarking a clip in the Library for the authenticated user.
     Guests receive a 401 AUTH_REQUIRED structured error so the frontend redirects to Log In.
     """
-    user = get_optional_user(request)
-    if not user:
-        raise StructuredAPIError(
-            status_code=401,
-            code="AUTH_REQUIRED",
-            message="Please log in to bookmark clips to your Saved collections.",
-        )
+    user = require_authenticated_user(request)
 
     clip = Clip.objects.filter(id=clip_id).first()
     if not clip:

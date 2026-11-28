@@ -1,9 +1,12 @@
 """
 API endpoints for the Finite Daily Home Feed (/api/v1/feed/).
-Enforces the 20-clip daily limit (or user's custom 20/30/50 limit) and 90-second video cap.
+Enforces the 20-clip daily limit (or user's custom 20/30/50 limit), 90-second video cap,
+rate limiting, and authentication on the 'Following' feed and session extensions.
 """
 from typing import Literal
 from ninja import Router
+from apps.accounts.auth import get_optional_user, require_authenticated_user
+from apps.common.ratelimit import rate_limit
 from .schemas import FiniteFeedResponse, FeedClipSchema
 
 feed_router = Router()
@@ -11,6 +14,7 @@ feed_router = Router()
 
 @feed_router.get("", response=FiniteFeedResponse)
 @feed_router.get("/", response=FiniteFeedResponse)
+@rate_limit("feed_read", limit=120, window_seconds=60)
 def get_home_feed(
     request,
     tab: Literal["explore", "following"] = "explore",
@@ -19,8 +23,17 @@ def get_home_feed(
 ):
     """
     Returns the finite daily feed for the Explore or Following tab.
-    When watched_today >= daily_limit, is_caught_up is True so the client renders AllCaughtUpView.
+    - Guests may browse `tab=explore`.
+    - `tab=following` strictly requires an authenticated user (`401 AUTH_REQUIRED` for guests).
     """
+    if tab == "following":
+        user = require_authenticated_user(request)
+        daily_limit = user.daily_watch_limit
+    else:
+        user = get_optional_user(request)
+        if user:
+            daily_limit = user.daily_watch_limit
+
     remaining = max(0, daily_limit - watched_today)
     sample_clip = FeedClipSchema(
         id="feed-clip-1",
@@ -51,9 +64,12 @@ def get_home_feed(
 
 
 @feed_router.post("/extend")
+@rate_limit("feed_extend", limit=15, window_seconds=60)
 def extend_daily_watch_session(request, extra_clips: int = 10):
-    """Grants +10 intentional clips when the user taps 'Watch 10 more clips today' on /caught-up."""
+    """Protected Endpoint: Grants +10 intentional clips when a logged-in user taps 'Watch 10 more clips today'."""
+    user = require_authenticated_user(request)
     return {
         "status": "extended",
+        "user": user.username,
         "extra_clips_added": extra_clips,
     }
