@@ -1,0 +1,1 @@
+"""Barakah Django configuration package."""
