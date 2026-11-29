@@ -10,11 +10,15 @@ import secrets
 from django.conf import settings
 from django.contrib.auth import authenticate, login as django_login, logout as django_logout
 from django.core.mail import send_mail
-from django.http import HttpResponse
+from django.db.models import F
+from django.http import HttpRequest, HttpResponse
 from django.utils import timezone
 from ninja import Router
+from apps.common.cdn import resolve_cdn_poster_url, resolve_cdn_video_url
 from apps.common.ratelimit import rate_limit
-from apps.content.models import Topic
+from apps.content.models import Topic, Clip
+from apps.feed.schemas import FeedClipSchema
+from apps.interactions.models import ClipLike, SavedClip
 from .auth import create_access_token, get_optional_user, require_authenticated_user
 from .models import (
     User,
@@ -34,8 +38,11 @@ from .schemas import (
     AuthUserPayload,
     UpdateWatchLimitInput,
     UpdateProfileInput,
+    ProfileMediaCardSchema,
     UserProfileOutput,
+    CreatorMediaItemSchema,
     PublicCreatorProfileOutput,
+    CreatorWatchResponseSchema,
 )
 
 auth_router = Router()
@@ -122,6 +129,9 @@ def _issue_verification_code(
     return code
 
 
+DEFAULT_AVATAR_URL = "https://lh3.googleusercontent.com/aida-public/AB6AXuCPYoKOKjG5dXlYYIr9sS6TQKSgFzdvaVx6MFKwKvD7g86Eo_ruS3W6OkcmEQYDqRWXJHMq3k9SjuB2YacENIJD6ugSRn0vNexCipfHHexs6JbyCYoSU0s3qcbZvxkEL9edtG9qy3KDbQf3yJAwOL9FhqcQl8ppQIXKJVNFmMbhw8Ckv7JjT2v_FGiCHsYD5bPfZql03b6AvOvl1bkV0trJgljdBohVT4cq3WH7kCs"
+
+
 def _build_auth_payload(user: User) -> AuthUserPayload:
     return AuthUserPayload(
         id=str(user.id),
@@ -129,6 +139,11 @@ def _build_auth_payload(user: User) -> AuthUserPayload:
         full_name=user.full_name,
         email=user.email,
         country_code=user.country_code,
+        avatar_url=user.avatar_url or DEFAULT_AVATAR_URL,
+        bio=user.bio or "",
+        badge_title=user.badge_title or "Verified Creator • Tadabbur",
+        specialty=user.specialty or "Tadabbur",
+        institution=user.institution or "",
         is_email_verified=user.is_email_verified,
         onboarding_completed=user.onboarding_completed,
         selected_topic_slugs=list(user.selected_topic_slugs or []),
@@ -324,7 +339,20 @@ def login(request, response: HttpResponse, payload: LoginInput):
     Returns distinct error codes if the email is unregistered vs. if the password is incorrect.
     """
     normalized_email = payload.email.lower().strip()
-    existing_user = User.objects.filter(email=normalized_email).first()
+    existing_user = User.objects.filter(email__iexact=normalized_email).first()
+    if not existing_user:
+        # Handle Gmail dot-insensitivity (e.g. almashood017@gmail.com <-> al.mashood017@gmail.com)
+        if normalized_email.endswith("@gmail.com"):
+            local_nodots = normalized_email.split("@")[0].replace(".", "")
+            for candidate in User.objects.filter(email__iendswith="@gmail.com"):
+                if candidate.email.split("@")[0].replace(".", "").lower() == local_nodots:
+                    existing_user = candidate
+                    break
+    if not existing_user:
+        # Also allow logging in via username
+        existing_user = User.objects.filter(
+            username__iexact=normalized_email.split("@")[0]
+        ).first()
     if not existing_user:
         raise StructuredAPIError(
             status_code=404,
@@ -335,7 +363,7 @@ def login(request, response: HttpResponse, payload: LoginInput):
             },
         )
 
-    user = authenticate(request, username=normalized_email, password=payload.password)
+    user = authenticate(request, username=existing_user.email, password=payload.password)
     if user is None:
         raise StructuredAPIError(
             status_code=401,
@@ -535,75 +563,283 @@ def save_onboarding_topics(request, payload: OnboardingTopicsInput):
     }
 
 
-@profiles_router.get("/me", response=UserProfileOutput)
-@rate_limit("profile_me_read", limit=60, window_seconds=60)
-def get_my_profile(request):
-    """Protected Endpoint: Returns the current authenticated user's profile (401 if unauthenticated)."""
-    user = require_authenticated_user(request)
-    watched_today = 4
-    remaining_today = max(0, user.daily_watch_limit - watched_today)
+def _format_duration_mmss(seconds: int) -> str:
+    mins = max(0, seconds) // 60
+    secs = max(0, seconds) % 60
+    return f"{mins:02d}:{secs:02d}"
+
+
+def _format_compact_views(views: int) -> str:
+    if views >= 1_000_000:
+        return f"{views / 1_000_000:.1f}M"
+    if views >= 1_000:
+        val = views / 1_000
+        return f"{int(val)}k" if val >= 100 else f"{val:.1f}k".replace(".0k", "k")
+    return str(views)
+
+
+def _serialize_user_profile(user: User) -> UserProfileOutput:
+    from apps.feed.api import get_or_create_fajr_watch_session
+
+    watch_session = get_or_create_fajr_watch_session(user)
+    watched_today = int(watch_session.watched_count)
+    remaining_today = max(0, watch_session.effective_limit - watched_today)
+
+    # 1. User's approved lectures / clips (strictly authored by this user; zero fake fallback items)
+    authored_approved = list(
+        Clip.objects.filter(
+            creator=user,
+            verification_status=Clip.VerificationStatus.APPROVED,
+        ).order_by("-created_at")[:24]
+    )
+
+    lectures_cards = [
+        ProfileMediaCardSchema(
+            id=str(c.id),
+            tab="lectures",
+            title=c.title or c.caption[:60],
+            image_url=c.poster_url or "",
+            video_url=resolve_cdn_video_url(c.video_url),
+            alt=f"{c.title} preview",
+            top_badge_label="Verified",
+            top_badge_variant="verified",
+            duration_or_queue_label=_format_duration_mmss(c.duration_seconds),
+            is_pending_card=False,
+            views_or_submitted_label=_format_compact_views(c.views_count),
+            topic_or_status_tag=(c.category_label or c.filter_key or "Tadabbur").split("•")[0].strip(),
+            is_draft_tag=False,
+        )
+        for c in authored_approved
+    ]
+
+    # 2. User's live Saved clips from SavedClip table (strictly what the user actually bookmarked)
+    saved_records = list(
+        SavedClip.objects.filter(user=user)
+        .select_related("clip")
+        .order_by("-created_at")[:50]
+    )
+    seen_saved_ids: set[str] = set()
+    saved_cards: list[ProfileMediaCardSchema] = []
+    for sc in saved_records:
+        cid = str(sc.clip_id)
+        if cid in seen_saved_ids:
+            continue
+        seen_saved_ids.add(cid)
+        c = sc.clip
+        saved_cards.append(
+            ProfileMediaCardSchema(
+                id=cid,
+                tab="saved",
+                title=c.title or c.caption[:60],
+                image_url=c.poster_url or "",
+                video_url=resolve_cdn_video_url(c.video_url),
+                alt=f"{c.title} saved preview",
+                top_badge_label="Verified",
+                top_badge_variant="verified",
+                duration_or_queue_label=_format_duration_mmss(c.duration_seconds),
+                is_pending_card=False,
+                views_or_submitted_label=_format_compact_views(c.views_count),
+                topic_or_status_tag=(c.category_label or c.filter_key or "Saved").split("•")[0].strip(),
+                is_draft_tag=False,
+            )
+        )
+
+    # 3. User's real Submissions (pending/rejected clips submitted by this user; zero fake "pm-pending-default" card)
+    pending_clips = list(
+        Clip.objects.filter(
+            creator=user,
+            verification_status__in=[
+                Clip.VerificationStatus.PENDING,
+                Clip.VerificationStatus.DRAFT,
+                Clip.VerificationStatus.REJECTED,
+            ],
+        ).order_by("-created_at")[:24]
+    )
+    submission_cards: list[ProfileMediaCardSchema] = [
+        ProfileMediaCardSchema(
+            id=str(pc.id),
+            tab="submissions",
+            title=pc.title or pc.caption[:60],
+            image_url=pc.poster_url or "",
+            video_url=resolve_cdn_video_url(pc.video_url),
+            alt=pc.title,
+            top_badge_label=pc.verification_status.title(),
+            top_badge_variant="admonition",
+            duration_or_queue_label="In Queue"
+            if pc.verification_status == Clip.VerificationStatus.PENDING
+            else pc.verification_status.title(),
+            is_pending_card=True,
+            views_or_submitted_label="Submitted for review",
+            topic_or_status_tag=pc.verification_status.title(),
+            is_draft_tag=True,
+        )
+        for pc in pending_clips
+    ]
+
+    live_followers_count = CreatorFollow.objects.filter(creator=user).count()
+    live_following_count = CreatorFollow.objects.filter(follower=user).count()
+    effective_following = live_following_count
+    effective_uploads = len(lectures_cards)
+
     return UserProfileOutput(
+        id=str(user.id),
         username=user.username,
         full_name=user.full_name,
         email=user.email,
         country_code=user.country_code,
-        avatar_url=user.avatar_url
-        or "https://lh3.googleusercontent.com/aida-public/AB6AXuCPYoKOKjG5dXlYYIr9sS6TQKSgFzdvaVx6MFKwKvD7g86Eo_ruS3W6OkcmEQYDqRWXJHMq3k9SjuB2YacENIJD6ugSRn0vNexCipfHHexs6JbyCYoSU0s3qcbZvxkEL9edtG9qy3KDbQf3yJAwOL9FhqcQl8ppQIXKJVNFmMbhw8Ckv7JjT2v_FGiCHsYD5bPfZql03b6AvOvl1bkV0trJgljdBohVT4cq3WH7kCs",
+        avatar_url=user.avatar_url or DEFAULT_AVATAR_URL,
         bio=user.bio
         or "Sharing intentional Tadabbur reflections, Qur'an insights, and Fajr reminders for daily peace.",
+        specialty=user.specialty or "Tadabbur",
+        institution=user.institution or "Barakah Sanctuary",
         is_email_verified=user.is_email_verified,
         is_verified_creator=user.is_verified_creator,
         badge_title=user.badge_title or "Verified Creator • Tadabbur",
         daily_watch_limit=user.daily_watch_limit,
+        extra_quota_granted=int(watch_session.extra_quota_granted),
+        effective_limit=int(watch_session.effective_limit),
         watched_today=watched_today,
         remaining_today=remaining_today,
-        followers_count=user.followers_count,
-        following_count=user.following_count,
-        uploads_count=user.uploads_count,
+        followers_count=live_followers_count,
+        following_count=effective_following,
+        uploads_count=effective_uploads,
+        saved_count=len(saved_cards),
+        submissions_count=len(submission_cards),
+        lectures=lectures_cards,
+        saved_items=saved_cards,
+        submissions=submission_cards,
     )
 
 
-@profiles_router.patch("/me/watch-limit")
+@profiles_router.get("/me", response=UserProfileOutput)
+@rate_limit("profile_me_read", limit=60, window_seconds=60)
+def get_my_profile(request):
+    """Protected Endpoint: Returns the current authenticated user's profile, stats, and media tabs."""
+    user = require_authenticated_user(request)
+    return _serialize_user_profile(user)
+
+
+@profiles_router.patch("/me/watch-limit", response=UserProfileOutput)
 @rate_limit("profile_watch_limit", limit=20, window_seconds=60)
 def update_watch_limit(request, payload: UpdateWatchLimitInput):
-    """Protected Endpoint: Updates the logged-in user's Daily Mindful Watch Limit (20, 30, or 50 clips/day)."""
+    """Protected Endpoint: Updates the logged-in user's Daily Mindful Watch Limit (20, 30, or 50 clips/day) and returns the updated profile."""
     user = require_authenticated_user(request)
     user.daily_watch_limit = payload.daily_watch_limit
     user.save(update_fields=["daily_watch_limit"])
-
-    return {
-        "status": "updated",
-        "daily_watch_limit": payload.daily_watch_limit,
-        "reset_cycle": "Fajr (05:12 AM)",
-    }
+    return _serialize_user_profile(user)
 
 
-@profiles_router.patch("/me")
-@rate_limit("profile_update", limit=20, window_seconds=60)
+@profiles_router.patch("/me", response=UserProfileOutput)
+@rate_limit("profile_update", limit=25, window_seconds=60)
 def update_my_profile(request, payload: UpdateProfileInput):
-    """Protected Endpoint: Updates the logged-in user's display name and bio in the database."""
+    """
+    Protected Endpoint: Updates the logged-in user's display name, username/handle,
+    avatar (photo Data URL or preset URL), bio, specialty, institution, and badge title.
+    """
     user = require_authenticated_user(request)
-    if payload.full_name is not None:
-        user.full_name = payload.full_name.strip()
-    if payload.bio is not None:
-        user.bio = payload.bio.strip()
-    user.save(update_fields=["full_name", "bio"])
+    updated_fields: list[str] = []
 
-    return {
-        "status": "updated",
-        "full_name": user.full_name,
-        "bio": user.bio,
-    }
+    if payload.full_name is not None:
+        clean_name = payload.full_name.strip()
+        if len(clean_name) < 2:
+            raise StructuredAPIError(
+                status_code=400,
+                code="INVALID_FULL_NAME",
+                message="Display name must be at least 2 characters.",
+                field_errors={"full_name": "Enter at least 2 characters."},
+            )
+        user.full_name = clean_name
+        updated_fields.append("full_name")
+
+    if payload.username is not None:
+        raw_handle = payload.username.strip().lstrip("@").lower()
+        clean_handle = re.sub(r"[^a-z0-9._-]+", "", raw_handle)
+        if len(clean_handle) < 3:
+            raise StructuredAPIError(
+                status_code=400,
+                code="INVALID_USERNAME",
+                message="Handle must be at least 3 characters (letters, numbers, dots, or hyphens).",
+                field_errors={"username": "Handle must be at least 3 characters."},
+            )
+        if (
+            User.objects.filter(username__iexact=clean_handle)
+            .exclude(id=user.id)
+            .exists()
+        ):
+            raise StructuredAPIError(
+                status_code=409,
+                code="USERNAME_TAKEN",
+                message="That handle is already taken by another member.",
+                field_errors={"username": "This handle is already in use."},
+            )
+        user.username = clean_handle
+        updated_fields.append("username")
+
+    if payload.bio is not None:
+        user.bio = payload.bio.strip()[:320]
+        updated_fields.append("bio")
+
+    if payload.avatar_url is not None:
+        clean_avatar = payload.avatar_url.strip()
+        if clean_avatar:
+            user.avatar_url = clean_avatar
+            updated_fields.append("avatar_url")
+
+    if payload.specialty is not None:
+        user.specialty = payload.specialty.strip()[:80]
+        updated_fields.append("specialty")
+
+    if payload.institution is not None:
+        user.institution = payload.institution.strip()[:140]
+        updated_fields.append("institution")
+
+    if payload.badge_title is not None:
+        user.badge_title = payload.badge_title.strip()[:80]
+        updated_fields.append("badge_title")
+
+    if payload.country_code is not None:
+        clean_cc = payload.country_code.strip().upper()[:10]
+        if clean_cc:
+            user.country_code = clean_cc
+            updated_fields.append("country_code")
+
+    if updated_fields:
+        user.save(update_fields=updated_fields)
+
+    return _serialize_user_profile(user)
+
+
+def _extract_speaker_citation(clip: Clip, uploader_name: str) -> str:
+    raw_speaker = (clip.scholar_name or "").strip()
+    if not raw_speaker:
+        return ""
+    if raw_speaker.lower() == (uploader_name or "").strip().lower():
+        return ""
+    return raw_speaker
 
 
 @profiles_router.get("/creators/{username}", response=PublicCreatorProfileOutput)
-def get_public_creator_profile(request, username: str):
-    """Returns a scholar/creator's public profile, bento stats, and verification status."""
-    creator = User.objects.filter(username__iexact=username).first()
+@rate_limit("creator_profile_read", limit=90, window_seconds=60)
+def get_public_creator_profile(request: HttpRequest, username: str):
+    """
+    Returns a real onboarded user's public Creator Profile (`/creator/{username}`),
+    backed 100% by their `User` record, live `CreatorFollow` stats (`Uploads`, `Followers`, `Following`),
+    and real approved `Clip` uploads (`Lectures`, `Reels`, `Posts`). Zero fabricated scholar profiles.
+    """
+    clean_username = username.strip().lstrip("@").lower()
+    creator = User.objects.filter(username__iexact=clean_username).first()
+    if not creator:
+        raise StructuredAPIError(
+            status_code=404,
+            code="CREATOR_NOT_FOUND",
+            message=f"No member profile found for @{clean_username}.",
+        )
+
     current_user = get_optional_user(request)
+    is_self = bool(current_user and current_user.id == creator.id)
     is_following = False
     alerts_on = False
-    if creator and current_user:
+    if current_user and not is_self:
         follow_rel = CreatorFollow.objects.filter(
             follower=current_user, creator=creator
         ).first()
@@ -611,68 +847,318 @@ def get_public_creator_profile(request, username: str):
             is_following = True
             alerts_on = follow_rel.notifications_enabled
 
-    if creator:
-        return PublicCreatorProfileOutput(
-            slug=creator.username,
-            name=creator.full_name,
-            handle=f"@{creator.username.replace('-', '')}",
-            badge_title=creator.badge_title or "Verified Scholar",
-            specialty=creator.specialty or "Quranic Studies",
-            institution=creator.institution or "Al-Azhar University • Yaqeen Alum",
-            avatar=creator.avatar_url,
-            bio=creator.bio,
-            followers=f"{creator.followers_count / 1000:.1f}k"
-            if creator.followers_count >= 1000
-            else str(creator.followers_count),
-            lectures_count=creator.uploads_count,
-            barakah_views=f"{creator.barakah_views_count / 1_000_000:.1f}M"
-            if creator.barakah_views_count >= 1_000_000
-            else str(creator.barakah_views_count),
-            is_following=is_following,
-            alerts_on=alerts_on,
+    live_followers = CreatorFollow.objects.filter(creator=creator).count()
+    live_following = CreatorFollow.objects.filter(follower=creator).count()
+
+    approved_clips = list(
+        Clip.objects.filter(
+            creator=creator,
+            verification_status=Clip.VerificationStatus.APPROVED,
+        ).order_by("-created_at")
+    )
+
+    lectures_count = 0
+    reels_count = 0
+    posts_count = 0
+    topics_seen: list[str] = []
+    media_items: list[CreatorMediaItemSchema] = []
+
+    for clip in approved_clips:
+        if clip.format == Clip.FormatChoices.LECTURE_URL:
+            fmt_tab: Literal["lectures", "reels", "posts"] = "lectures"
+            lectures_count += 1
+        elif clip.format == Clip.FormatChoices.POST:
+            fmt_tab = "posts"
+            posts_count += 1
+        else:
+            fmt_tab = "reels"
+            reels_count += 1
+
+        topic_tag = (
+            (clip.category_label or clip.filter_key or "Reflection")
+            .split("•")[0]
+            .strip()
+        )
+        if topic_tag and topic_tag not in topics_seen:
+            topics_seen.append(topic_tag)
+
+        media_items.append(
+            CreatorMediaItemSchema(
+                id=str(clip.id),
+                format_tab=fmt_tab,
+                topic_tag=topic_tag,
+                title=clip.title or clip.caption[:65],
+                caption=clip.caption,
+                speaker_citation=_extract_speaker_citation(clip, creator.full_name),
+                duration=_format_duration_mmss(clip.duration_seconds),
+                duration_seconds=clip.duration_seconds,
+                views=_format_compact_views(clip.views_count),
+                views_count=clip.views_count,
+                likes_count=clip.likes_count,
+                image_url=resolve_cdn_poster_url(clip.poster_url),
+                video_url=resolve_cdn_video_url(clip.video_url, request=request),
+                created_at_iso=clip.created_at.isoformat(),
+            )
         )
 
+    raw_badge = (creator.badge_title or "").strip()
+    if not raw_badge or "scholar" in raw_badge.lower():
+        badge_title = (
+            "Verified Creator" if creator.is_verified_creator else "Community Member"
+        )
+    else:
+        badge_title = raw_badge
+
     return PublicCreatorProfileOutput(
-        slug=username,
-        name="Dr. Omar Farooq",
-        handle=f"@{username.replace('-', '')}",
-        badge_title="Verified Scholar",
-        specialty="Quranic Studies",
-        institution="Al-Azhar University • Yaqeen Alum",
-        avatar="https://lh3.googleusercontent.com/aida-public/AB6AXuDQJjRkz_bGa6CkvIUG9qyKhajX0bv0rjmA8KWgedodUDI85TBlXVzTqeO0hfZ6aP5WCfujmuZEsMKBx3ScuENphqEfScl3CuUDFzBZjSCwBXFSWNPdvoGdPC3MVmIjbytZwevzbJ0G-iawZQzhR4qNpfYKcCJZa6DToXf86pJTYgsbEUOsfoDa-rsJlTAH1EYxTlRhjncyIEjbdlIhI_4l-m7viwha76CcKCNKBag",
-        bio="Sharing daily reminders on purifying the heart (Tazkiyah), Seerah insights, and nurturing mindful family homes. Guided by verified authentic sources.",
-        followers="34.8k",
-        lectures_count=142,
-        barakah_views="4.2M",
-        is_following=False,
-        alerts_on=False,
+        slug=creator.username,
+        name=creator.full_name or creator.username,
+        handle=f"@{creator.username}",
+        badge_title=badge_title,
+        is_verified_creator=creator.is_verified_creator,
+        is_self=is_self,
+        specialty=(creator.specialty or "").strip(),
+        institution=(creator.institution or "").strip(),
+        avatar=(creator.avatar_url or "").strip(),
+        bio=(creator.bio or "").strip(),
+        uploads_count=len(approved_clips),
+        followers=_format_compact_views(live_followers),
+        followers_count=live_followers,
+        following=_format_compact_views(live_following),
+        following_count=live_following,
+        lectures_count=lectures_count,
+        reels_count=reels_count,
+        posts_count=posts_count,
+        topics=topics_seen,
+        is_following=is_following,
+        alerts_on=alerts_on,
+        items=media_items,
+    )
+
+
+@profiles_router.get(
+    "/creators/{username}/watch",
+    response=CreatorWatchResponseSchema,
+)
+@rate_limit("creator_watch_read", limit=90, window_seconds=60)
+def get_creator_watch_queue(
+    request: HttpRequest,
+    username: str,
+    focus_clip_id: str = "",
+    tab: str = "all",
+    topic: str = "",
+):
+    """
+    Quota-exempt Creator Profile viewer endpoint (`/creator/{username}/watch`):
+    Returns this uploader's approved playable clips filtered by active tab/topic.
+    """
+    clean_username = username.strip().lstrip("@").lower()
+    creator = User.objects.filter(username__iexact=clean_username).first()
+    if not creator:
+        raise StructuredAPIError(
+            status_code=404,
+            code="CREATOR_NOT_FOUND",
+            message=f"No member profile found for @{clean_username}.",
+        )
+
+    clean_focus = focus_clip_id.strip()
+    clean_tab = tab.strip().lower() or "all"
+    clean_topic = topic.strip()
+    max_cap = getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 120)
+
+    current_user = get_optional_user(request)
+    liked_clip_ids: set[str] = set()
+    saved_clip_ids: set[str] = set()
+    is_following_creator = False
+    if current_user:
+        liked_clip_ids = {
+            str(cid)
+            for cid in ClipLike.objects.filter(user=current_user).values_list(
+                "clip_id", flat=True
+            )
+        }
+        saved_clip_ids = {
+            str(cid)
+            for cid in SavedClip.objects.filter(user=current_user).values_list(
+                "clip_id", flat=True
+            )
+        }
+        if current_user.id != creator.id:
+            is_following_creator = CreatorFollow.objects.filter(
+                follower=current_user, creator=creator
+            ).exists()
+
+    qs = (
+        Clip.objects.filter(
+            creator=creator,
+            verification_status=Clip.VerificationStatus.APPROVED,
+        )
+        .exclude(video_url="")
+        .order_by("-created_at")
+    )
+    if clean_tab == "lectures":
+        qs = qs.filter(format=Clip.FormatChoices.LECTURE_URL)
+    elif clean_tab == "reels":
+        qs = qs.filter(format=Clip.FormatChoices.REEL)
+    elif clean_tab == "posts":
+        qs = qs.filter(format=Clip.FormatChoices.POST)
+
+    candidate_clips = list(qs)
+    if clean_topic and clean_topic.lower() != "all":
+        candidate_clips = [
+            c
+            for c in candidate_clips
+            if (c.category_label or c.filter_key or "")
+            .split("•")[0]
+            .strip()
+            .lower()
+            == clean_topic.lower()
+        ]
+
+    if clean_focus and not any(str(c.id) == clean_focus for c in candidate_clips):
+        focused_clip = (
+            Clip.objects.filter(
+                id=clean_focus,
+                creator=creator,
+                verification_status=Clip.VerificationStatus.APPROVED,
+            )
+            .exclude(video_url="")
+            .first()
+        )
+        if focused_clip:
+            candidate_clips = [focused_clip] + candidate_clips
+
+    serialized_clips: list[FeedClipSchema] = []
+    seen_ids: set[str] = set()
+    creator_display = creator.full_name or creator.username
+
+    for clip in candidate_clips:
+        cid = str(clip.id)
+        if cid in seen_ids:
+            continue
+        resolved_video = resolve_cdn_video_url(clip.video_url, request=request)
+        if not resolved_video:
+            continue
+        seen_ids.add(cid)
+
+        tags = (
+            [str(t) for t in clip.topic_tags if str(t).strip()]
+            if isinstance(clip.topic_tags, list)
+            else []
+        )
+        serialized_clips.append(
+            FeedClipSchema(
+                id=cid,
+                title=clip.title or clip.caption[:60],
+                video_src=resolved_video,
+                cdn_video_src=resolved_video,
+                poster_url=resolve_cdn_poster_url(clip.poster_url),
+                scholar=creator_display,
+                scholar_slug=creator.username,
+                speaker_citation=_extract_speaker_citation(clip, creator_display),
+                uploader_email=creator.email,
+                institute=(creator.institution or "").strip(),
+                avatar=(creator.avatar_url or "").strip(),
+                arabic_ayah=(clip.arabic_ayah or "").strip(),
+                ayah_ref=(clip.quran_reference or "").strip(),
+                caption=clip.caption,
+                tags=tags,
+                likes_count=clip.likes_count,
+                comments_count=clip.comments_count,
+                saves_count=clip.saves_count,
+                reshares_count=getattr(clip, "reshares_count", 0),
+                is_liked=cid in liked_clip_ids,
+                is_saved=cid in saved_clip_ids,
+                is_following=is_following_creator,
+                duration_seconds=min(int(clip.duration_seconds or 30), max_cap),
+                max_duration_seconds=max_cap,
+            )
+        )
+
+    initial_index = 0
+    if clean_focus:
+        for idx, item in enumerate(serialized_clips):
+            if item.id == clean_focus:
+                initial_index = idx
+                break
+
+    return CreatorWatchResponseSchema(
+        slug=creator.username,
+        creator_name=creator_display,
+        creator_handle=f"@{creator.username}",
+        back_href=f"/creator/{creator.username}",
+        total_count=len(serialized_clips),
+        initial_index=initial_index,
+        clips=serialized_clips,
     )
 
 
 @profiles_router.post("/creators/{username}/follow")
 @rate_limit("creator_follow", limit=30, window_seconds=60)
-def toggle_creator_follow(request, username: str, alerts_on: bool = False):
-    """Protected Endpoint: Toggles following a creator and optional lecture notification bell alerts."""
+def toggle_creator_follow(
+    request,
+    username: str,
+    action: str = "toggle_alerts_or_follow",
+):
+    """
+    Protected Endpoint: Toggles following a real user (`action='toggle_follow'`)
+    or toggles notification alerts (`action='toggle_alerts'`). Never creates ghost users
+    and prevents following oneself.
+    """
     user = require_authenticated_user(request)
-    creator = User.objects.filter(username__iexact=username).first()
-    if creator and creator.id != user.id:
-        existing = CreatorFollow.objects.filter(follower=user, creator=creator).first()
+    clean_slug = username.strip().lstrip("@").lower()
+    creator = User.objects.filter(username__iexact=clean_slug).first()
+    if not creator:
+        raise StructuredAPIError(
+            status_code=404,
+            code="CREATOR_NOT_FOUND",
+            message=f"No member profile found for @{clean_slug}.",
+        )
+    if creator.id == user.id:
+        raise StructuredAPIError(
+            status_code=400,
+            code="CANNOT_FOLLOW_SELF",
+            message="You cannot follow your own profile.",
+        )
+
+    existing = CreatorFollow.objects.filter(follower=user, creator=creator).first()
+
+    if action == "toggle_alerts":
         if existing:
-            existing.delete()
-            is_following = False
+            existing.notifications_enabled = not existing.notifications_enabled
+            existing.save(update_fields=["notifications_enabled", "updated_at"])
+            is_following = True
+            alerts_on = existing.notifications_enabled
         else:
             CreatorFollow.objects.create(
                 follower=user,
                 creator=creator,
-                notifications_enabled=alerts_on,
+                notifications_enabled=True,
             )
             is_following = True
+            alerts_on = True
     else:
-        is_following = True
+        if existing:
+            existing.delete()
+            is_following = False
+            alerts_on = False
+        else:
+            CreatorFollow.objects.create(
+                follower=user,
+                creator=creator,
+                notifications_enabled=False,
+            )
+            is_following = True
+            alerts_on = False
+
+    live_creator_followers = CreatorFollow.objects.filter(creator=creator).count()
+    live_user_following = CreatorFollow.objects.filter(follower=user).count()
+    User.objects.filter(id=creator.id).update(followers_count=live_creator_followers)
+    User.objects.filter(id=user.id).update(following_count=live_user_following)
 
     return {
         "status": "ok",
-        "creator": username,
+        "creator": creator.username,
         "is_following": is_following,
-        "alerts_on": alerts_on if is_following else False,
+        "alerts_on": alerts_on,
+        "followers_count": live_creator_followers,
     }

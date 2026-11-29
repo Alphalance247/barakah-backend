@@ -52,6 +52,11 @@ def get_optional_user(request: HttpRequest) -> User | None:
         if not user_id:
             return None
         user = User.objects.filter(id=user_id, is_active=True).first()
+        if not user and decoded.get("email"):
+            user = User.objects.filter(
+                email__iexact=str(decoded.get("email")),
+                is_active=True,
+            ).first()
         if user:
             setattr(request, "authenticated_barakah_user", user)
         return user

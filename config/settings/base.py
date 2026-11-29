@@ -130,10 +130,14 @@ CACHES = {
     }
 }
 
-# Barakah Domain Constants
-BARAKAH_MAX_CLIP_DURATION_SECONDS = 90
+# Barakah Domain Constants (2-minute / 120s maximum video duration with auto-trim)
+BARAKAH_MAX_CLIP_DURATION_SECONDS = 120
 BARAKAH_DEFAULT_DAILY_WATCH_LIMIT = 20
 BARAKAH_ALLOWED_DAILY_LIMITS = (20, 30, 50)
+
+# CDN Media Delivery Configuration (Cloudflare R2 / S3 / CloudFront / BunnyCDN ready)
+BARAKAH_CDN_BASE_URL = os.getenv("BARAKAH_CDN_BASE_URL", "").rstrip("/")
+BARAKAH_MEDIA_CACHE_MAX_AGE = 604800  # 7 days edge cache
 
 # Email Configuration (Console + Database inspectable in local dev; SMTP in production)
 EMAIL_BACKEND = os.getenv(

@@ -2,6 +2,7 @@
 from typing import Literal
 from ninja import Schema
 from pydantic import EmailStr, Field
+from apps.feed.schemas import FeedClipSchema
 
 
 class SignUpInput(Schema):
@@ -46,6 +47,11 @@ class AuthUserPayload(Schema):
     full_name: str
     email: str
     country_code: str
+    avatar_url: str = ""
+    bio: str = ""
+    badge_title: str = "Verified Creator • Tadabbur"
+    specialty: str = "Tadabbur"
+    institution: str = ""
     is_email_verified: bool
     onboarding_completed: bool
     selected_topic_slugs: list[str]
@@ -66,25 +72,74 @@ class UpdateWatchLimitInput(Schema):
 
 class UpdateProfileInput(Schema):
     full_name: str | None = None
+    username: str | None = None
     bio: str | None = Field(default=None, max_length=320)
+    avatar_url: str | None = None
+    specialty: str | None = None
+    institution: str | None = None
+    badge_title: str | None = None
+    country_code: str | None = None
+
+
+class ProfileMediaCardSchema(Schema):
+    id: str
+    tab: Literal["lectures", "saved", "submissions"]
+    title: str
+    image_url: str = ""
+    video_url: str = ""
+    alt: str = ""
+    top_badge_label: str = "Verified"
+    top_badge_variant: Literal["verified", "admonition"] = "verified"
+    duration_or_queue_label: str = "01:30"
+    is_pending_card: bool = False
+    views_or_submitted_label: str = "1.2k"
+    topic_or_status_tag: str = "Tadabbur"
+    is_draft_tag: bool = False
 
 
 class UserProfileOutput(Schema):
+    id: str
     username: str
     full_name: str
     email: str
     country_code: str
     avatar_url: str
     bio: str
+    specialty: str
+    institution: str
     is_email_verified: bool = True
     is_verified_creator: bool
     badge_title: str
     daily_watch_limit: int
+    extra_quota_granted: int = 0
+    effective_limit: int = 20
     watched_today: int
     remaining_today: int
     followers_count: int
     following_count: int
     uploads_count: int
+    saved_count: int
+    submissions_count: int
+    lectures: list[ProfileMediaCardSchema]
+    saved_items: list[ProfileMediaCardSchema]
+    submissions: list[ProfileMediaCardSchema]
+
+
+class CreatorMediaItemSchema(Schema):
+    id: str
+    format_tab: Literal["lectures", "reels", "posts"]
+    topic_tag: str
+    title: str
+    caption: str
+    speaker_citation: str = ""
+    duration: str
+    duration_seconds: int = 0
+    views: str
+    views_count: int = 0
+    likes_count: int = 0
+    image_url: str = ""
+    video_url: str = ""
+    created_at_iso: str
 
 
 class PublicCreatorProfileOutput(Schema):
@@ -92,12 +147,31 @@ class PublicCreatorProfileOutput(Schema):
     name: str
     handle: str
     badge_title: str
-    specialty: str
-    institution: str
-    avatar: str
-    bio: str
-    followers: str
-    lectures_count: int
-    barakah_views: str
-    is_following: bool
-    alerts_on: bool
+    is_verified_creator: bool = False
+    is_self: bool = False
+    specialty: str = ""
+    institution: str = ""
+    avatar: str = ""
+    bio: str = ""
+    uploads_count: int = 0
+    followers: str = "0"
+    followers_count: int = 0
+    following: str = "0"
+    following_count: int = 0
+    lectures_count: int = 0
+    reels_count: int = 0
+    posts_count: int = 0
+    topics: list[str] = []
+    is_following: bool = False
+    alerts_on: bool = False
+    items: list[CreatorMediaItemSchema] = []
+
+
+class CreatorWatchResponseSchema(Schema):
+    slug: str
+    creator_name: str
+    creator_handle: str
+    back_href: str
+    total_count: int
+    initial_index: int = 0
+    clips: list[FeedClipSchema]

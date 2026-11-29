@@ -123,6 +123,7 @@ class Clip(TimeStampedUUIDModel):
     likes_count = models.PositiveIntegerField(default=0)
     comments_count = models.PositiveIntegerField(default=0)
     saves_count = models.PositiveIntegerField(default=0)
+    reshares_count = models.PositiveIntegerField(default=0)
 
     class Meta:
         ordering = ["-created_at"]

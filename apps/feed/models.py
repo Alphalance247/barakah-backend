@@ -6,6 +6,7 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 from apps.common.models import TimeStampedUUIDModel
+from apps.content.models import Clip
 
 
 class DailyWatchSession(TimeStampedUUIDModel):
@@ -27,6 +28,8 @@ class DailyWatchSession(TimeStampedUUIDModel):
     class Meta:
         unique_together = ("user", "fajr_cycle_date")
         ordering = ["-fajr_cycle_date"]
+        verbose_name = "Daily Fajr Watch Session"
+        verbose_name_plural = "Daily Fajr Watch Sessions"
 
     @property
     def effective_limit(self) -> int:
@@ -35,3 +38,15 @@ class DailyWatchSession(TimeStampedUUIDModel):
     @property
     def is_caught_up(self) -> bool:
         return self.watched_count >= self.effective_limit
+
+
+class HomeFeedReel(Clip):
+    """
+    Proxy model exposing the Home Feed vertical Reels directly inside the
+    'Finite Daily Feed & Fajr Quota' section of the Django Admin Dashboard.
+    """
+
+    class Meta:
+        proxy = True
+        verbose_name = "Home Feed Reel"
+        verbose_name_plural = "Home Feed Reels (Explore & Following)"

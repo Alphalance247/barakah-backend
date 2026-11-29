@@ -16,7 +16,7 @@ api = NinjaAPI(
     version="1.0.0",
     description=(
         "Verified Islamic short-video and lecture PWA backend. "
-        "Enforces the 90-second clip duration cap, finite daily Fajr watch quota, "
+        "Enforces the 120-second (2-minute) clip duration cap, finite daily Fajr watch quota, "
         "and Automated Sacred Verification queue."
     ),
     urls_namespace="barakah_api_v1",
@@ -86,7 +86,7 @@ def health_check(request):
     return {
         "status": "ok",
         "service": "barakah-backend",
-        "max_clip_duration_seconds": 90,
+        "max_clip_duration_seconds": 120,
         "default_daily_watch_limit": 20,
         "reset_cycle": "Fajr (05:12 AM)",
     }

@@ -113,6 +113,20 @@ class Collection(TimeStampedUUIDModel):
         help_text="e.g. 'Daily 8:00 PM' or 'Fajr Reflection • 05:45 AM'",
     )
     clips_count = models.PositiveIntegerField(default=0)
+    top_badge_icon = models.CharField(max_length=40, default="alarm")
+    top_badge_filled = models.BooleanField(default=False)
+    bottom_text = models.CharField(max_length=80, blank=True, default="Updated recently")
+    bottom_icon = models.CharField(max_length=40, blank=True, default="")
+    bottom_color_class = models.CharField(
+        max_length=80,
+        blank=True,
+        default="text-on-surface-variant",
+    )
+    thumbnails = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="4 thumbnail image URLs for the 2x2 collection preview grid.",
+    )
 
     class Meta:
         ordering = ["-updated_at"]

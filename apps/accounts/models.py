@@ -26,7 +26,7 @@ class User(AbstractUser):
     email = models.EmailField(unique=True, db_index=True)
     full_name = models.CharField(max_length=150)
     country_code = models.CharField(max_length=10, default="US")
-    avatar_url = models.URLField(max_length=500, blank=True, default="")
+    avatar_url = models.TextField(blank=True, default="")
     bio = models.TextField(max_length=320, blank=True, default="")
 
     # Optional demographic fields (editable later in profile)
