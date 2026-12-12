@@ -15,9 +15,10 @@ class SubmitClipInput(Schema):
     was_auto_trimmed: bool = False
     video_url: str = ""
     poster_url: str = ""
+    storage_key: str = ""
     lecture_url: str = ""
     topics: list[str] = Field(default_factory=lambda: ["Quran Tadabbur"])
-    scholar_name: str = Field(..., min_length=2, max_length=150)
+    scholar_name: str = Field(default="", max_length=150)
     quran_reference: str = ""
     audio_track: str = ""
     location_name: str = ""
@@ -72,13 +73,6 @@ class LibraryExploreClipSchema(Schema):
     created_at_iso: str
 
 
-class AdhkarAudioDrawerSchema(Schema):
-    title: str
-    reciter: str
-    duration: str
-    audio_url: str
-
-
 class LibraryResponseSchema(Schema):
     query: str
     active_filter: str
@@ -88,7 +82,6 @@ class LibraryResponseSchema(Schema):
     curated_and_verified: bool = True
     popular_clips: list[LibraryPopularClipSchema]
     explore_clips: list[LibraryExploreClipSchema]
-    adhkar_audio_drawer: AdhkarAudioDrawerSchema
 
 
 class PopularThisWeekClipSchema(Schema):

@@ -56,13 +56,13 @@ class AuthUserPayload(Schema):
     onboarding_completed: bool
     selected_topic_slugs: list[str]
     daily_watch_limit: int
+    notifications_enabled: bool = False
 
 
 class AuthSuccessOutput(Schema):
     status: str
     next_step: str
-    access_token: str
-    verification_code_preview: str | None = None
+    access_token: str = ""
     user: AuthUserPayload
 
 
@@ -79,6 +79,7 @@ class UpdateProfileInput(Schema):
     institution: str | None = None
     badge_title: str | None = None
     country_code: str | None = None
+    notifications_enabled: bool | None = None
 
 
 class ProfileMediaCardSchema(Schema):
@@ -109,6 +110,7 @@ class UserProfileOutput(Schema):
     institution: str
     is_email_verified: bool = True
     is_verified_creator: bool
+    notifications_enabled: bool = False
     badge_title: str
     daily_watch_limit: int
     extra_quota_granted: int = 0

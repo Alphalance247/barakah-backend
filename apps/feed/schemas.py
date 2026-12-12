@@ -5,6 +5,7 @@ from ninja import Schema
 
 class FeedClipSchema(Schema):
     id: str
+    slot_index: int = 0
     title: str
     video_src: str
     cdn_video_src: str
@@ -12,7 +13,9 @@ class FeedClipSchema(Schema):
     scholar: str
     scholar_slug: str
     speaker_citation: str = ""
-    uploader_email: str
+    topic_label: str = ""
+    is_own_upload: bool = False
+    is_verified: bool = False
     institute: str
     avatar: str = ""
     arabic_ayah: str = ""
@@ -25,6 +28,7 @@ class FeedClipSchema(Schema):
     reshares_count: int
     is_liked: bool = False
     is_saved: bool = False
+    is_reshared: bool = False
     is_following: bool = False
     duration_seconds: int
     max_duration_seconds: int = 120
@@ -34,9 +38,18 @@ class FiniteFeedResponse(Schema):
     tab: Literal["explore", "following"]
     daily_limit: int
     extra_quota_granted: int = 0
+    max_daily_extra_quota: int = 20
+    can_extend_today: bool = True
     effective_limit: int
     watched_today: int
+    carried_watched_count: int = 0
     remaining_today: int
+    total_deck_count: int = 0
+    cursor: int = 0
+    next_cursor: int | None = None
+    has_more: bool = False
+    resume_slot_index: int = 0
+    initial_local_index: int = 0
     is_caught_up: bool
     fajr_cycle_date: str
     cdn_enabled: bool

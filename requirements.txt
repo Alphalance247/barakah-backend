@@ -8,11 +8,20 @@ django-cors-headers>=4.6.0
 argon2-cffi>=23.1.0
 PyJWT>=2.9.0
 
-# Database & Environment
+# Database, Cache & Environment
 python-dotenv>=1.0.1
 psycopg[binary]>=3.2.0
+redis>=5.2.0
 
-# Media & Cloud Storage (S3 / Cloudflare R2 ready)
+# Static Files, Media & Cloud Storage (WhiteNoise + S3 / Cloudflare R2 ready)
+whitenoise>=6.8.0
 Pillow>=11.0.0
 django-storages[s3]>=1.14.4
 boto3>=1.35.0
+
+# Observability (optional via SENTRY_DSN)
+sentry-sdk[django]>=2.19.0
+
+# ASGI & Native WebSocket Server (/ws/interactions/)
+uvicorn>=0.32.0
+websockets>=13.0

@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import ClipLike, Comment, CommentReport, Collection, SavedClip
+from .models import ClipLike, Comment, CommentLike, CommentReport, Collection, SavedClip
 
 
 @admin.register(Comment)
@@ -37,4 +37,5 @@ class CollectionAdmin(admin.ModelAdmin):
 
 
 admin.site.register(ClipLike)
+admin.site.register(CommentLike)
 admin.site.register(SavedClip)

@@ -1,25 +1,30 @@
 """
-Database-Backed API endpoints for the Finite Daily Home Feed (/api/v1/feed/)
+Database-Backed API endpoints for the Paginated Finite Daily Home Feed (/api/v1/feed/)
 and HTTP 206 Partial Content Video Streaming (/api/v1/feed/stream/{filename}).
 
 Implements:
 1. Real `MEDIA_ROOT/videos/` byte-range video streaming (`206 Partial Content`, `Accept-Ranges: bytes`,
-   `Cache-Control`) so scrubbing/seeking works natively from the Django backend without `frontend/public/videos/`.
-2. Real `DailyWatchSession` Fajr-to-Fajr cycle calculation (`05:12 AM` Fajr boundary), excluding already-watched
-   clips, enforcing `effective_limit = daily_watch_limit + extra_quota_granted`, and persisting `POST /feed/watched/{clip_id}`
-   and `POST /feed/extend`.
-3. Real `Following` tab filtering (`tab="following"`) matching `CreatorFollow` relationships.
-4. Zero fabricated fallbacks: empty `arabic_ayah` / `ayah_ref` / `avatar` / `0` `comments_count` stay truthful.
+   `Cache-Control`) so scrubbing/seeking works natively from the Django backend.
+2. Persisted Daily Deck (`DailyWatchSession.session_deck_ids` + `watched_slot_indices`) resetting at Fajr (`05:12 AM`):
+   - Locks in today's ordered deck of `effective_limit` slots (e.g. 20, 30, or 50, growing when extended by +10).
+   - Paginates in 10-clip batches (`limit=10`, `cursor` -> `next_cursor`, `has_more`) for fast infinite scrolling.
+   - Tracks completion by `slot_index` so scrolling back to re-watch an earlier clip NEVER double-counts.
+   - Preserves earlier clips in the deck and returns `resume_slot_index` so navigating away and returning
+     resumes right where the user left off without shrinking or wiping out earlier clips.
 """
 from datetime import datetime, time, timedelta
 import mimetypes
 import os
+import random
 import re
 from pathlib import Path
 from typing import Iterator, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.conf import settings
-from django.db.models import F, Q
+from django.core.cache import cache
+from django.db import IntegrityError, transaction
+from django.db.models import F
 from django.http import FileResponse, Http404, HttpRequest, StreamingHttpResponse
 from django.utils import timezone
 from ninja import Router
@@ -29,8 +34,9 @@ from apps.accounts.auth import get_optional_user, require_authenticated_user
 from apps.accounts.models import CreatorFollow
 from apps.common.cdn import resolve_cdn_poster_url, resolve_cdn_video_url
 from apps.common.ratelimit import rate_limit
+from apps.common.validators import clean_avatar_url, parse_uuid_or_none
 from apps.content.models import Clip
-from apps.interactions.models import ClipLike, SavedClip
+from apps.interactions.models import ClipLike, ClipReshare, SavedClip
 from .models import DailyWatchSession
 from .schemas import FiniteFeedResponse, FeedClipSchema
 
@@ -38,44 +44,32 @@ feed_router = Router()
 
 FAJR_RESET_HOUR = 5
 FAJR_RESET_MINUTE = 12
-
-SCHOLAR_AVATAR_MAP = {
-    "sh. omar sulaiman": "https://lh3.googleusercontent.com/aida-public/AB6AXuDTjBYUNCtw6WFjawNCFE3YA3Vc-TqmysjuMM4ewsZVd_5ERBfPb4_8KGyeo4X_oeGpuIUGfjkJeqdNy6y5txGanG6eTcLYmK3EUzGEo_pWOuw9-sEJeUDzs1hC6JxA6g171cBYo8YCU88GkA41M4LkkeF3xVXGCwBW6q6eHQqogo8qtKy9fXVW0pkWkZ2BRprBgQungDCiaIgpP4VLOYdsGmC3V9GcmUV5dKDNmGI",
-    "sh. omar suleiman": "https://lh3.googleusercontent.com/aida-public/AB6AXuDTjBYUNCtw6WFjawNCFE3YA3Vc-TqmysjuMM4ewsZVd_5ERBfPb4_8KGyeo4X_oeGpuIUGfjkJeqdNy6y5txGanG6eTcLYmK3EUzGEo_pWOuw9-sEJeUDzs1hC6JxA6g171cBYo8YCU88GkA41M4LkkeF3xVXGCwBW6q6eHQqogo8qtKy9fXVW0pkWkZ2BRprBgQungDCiaIgpP4VLOYdsGmC3V9GcmUV5dKDNmGI",
-    "dr. omar farooq": "https://lh3.googleusercontent.com/aida-public/AB6AXuDQJjRkz_bGa6CkvIUG9qyKhajX0bv0rjmA8KWgedodUDI85TBlXVzTqeO0hfZ6aP5WCfujmuZEsMKBx3ScuENphqEfScl3CuUDFzBZjSCwBXFSWNPdvoGdPC3MVmIjbytZwevzbJ0G-iawZQzhR4qNpfYKcCJZa6DToXf86pJTYgsbEUOsfoDa-rsJlTAH1EYxTlRhjncyIEjbdlIhI_4l-m7viwha76CcKCNKBag",
-    "ustadh bilal ismail": "https://lh3.googleusercontent.com/aida-public/AB6AXuCPYoKOKjG5dXlYYIr9sS6TQKSgFzdvaVx6MFKwKvD7g86Eo_ruS3W6OkcmEQYDqRWXJHMq3k9SjuB2YacENIJD6ugSRn0vNexCipfHHexs6JbyCYoSU0s3qcbZvxkEL9edtG9qy3KDbQf3yJAwOL9FhqcQl8ppQIXKJVNFmMbhw8Ckv7JjT2v_FGiCHsYD5bPfZql03b6AvOvl1bkV0trJgljdBohVT4cq3WH7kCs",
-    "dr. haifaa younis": "https://lh3.googleusercontent.com/aida-public/AB6AXuAUVZ1yV-YnUDCIkcV4hGZuqN4kcpf6vfBFWYsju7DaMS7tPi6-un16tmITRwelSCSNpwoS3yGfHv-vLFlmlPFmGRINvdiETfK7WYuECLzlajpNBpederD_gxOYC-UDwZc1oHyB5xUnmO2GWTjSsKOnY-rStSF8o27PtwKRSMXp0vLZu4AP0UwgUt72G_rbiUateQi6JqFQX5AYoQ8J8K_TKUnWGBp49_YSWAu4sDc",
-    "mufti menk": "https://lh3.googleusercontent.com/aida-public/AB6AXuDM8mtQAYO72OlO8kU-3oZuJgE78x53HMcm9eXfDd1bn221F3WFRdoUn2H2aX6-MKTgRit_zIO6Upet7AW-sSdlzIC6sbUansBguqEoG2Ogc_Ij57m62NmeWeGVKD4Si7Ja7nAPQX94vywpkK3wDKDnoZVl1Z-wt5-zQFocVnByQ6SgZGyFo_9gkEJjYMU4FWtU_3VQCcmt0HGQ-LhsYqHDwDsZPRfrrjc3VQQZmos",
-    "ustadh nouman ali khan": "https://lh3.googleusercontent.com/aida-public/AB6AXuDTjBYUNCtw6WFjawNCFE3YA3Vc-TqmysjuMM4ewsZVd_5ERBfPb4_8KGyeo4X_oeGpuIUGfjkJeqdNy6y5txGanG6eTcLYmK3EUzGEo_pWOuw9-sEJeUDzs1hC6JxA6g171cBYo8YCU88GkA41M4LkkeF3xVXGCwBW6q6eHQqogo8qtKy9fXVW0pkWkZ2BRprBgQungDCiaIgpP4VLOYdsGmC3V9GcmUV5dKDNmGI",
-}
+DEFAULT_PAGE_SIZE = 10
+MAX_DAILY_EXTRA_QUOTA = 20
 
 RANGE_HEADER_RE = re.compile(r"bytes=(\d*)-(\d*)")
 
 
 def slugify_scholar_name(name: str) -> str:
-    """Canonical scholar slugifier shared across feed, library, and follow endpoints."""
+    """Canonical URL-safe slugifier shared across feed, library, and creator endpoints."""
     lower = (name or "").strip().lower()
-    if "omar farooq" in lower:
-        return "dr-omar-farooq"
-    if "omar sulaiman" in lower or "omar suleiman" in lower:
-        return "sh-omar-sulaiman"
-    if "bilal" in lower:
-        return "ustadh-bilal-ismail"
-    if "haifaa" in lower:
-        return "dr-haifaa-younis"
-    if "menk" in lower:
-        return "mufti-menk"
-    if "nouman" in lower:
-        return "ustadh-nouman-ali-khan"
-    return re.sub(r"[^a-z0-9]+", "-", lower).strip("-") or "scholar"
+    return re.sub(r"[^a-z0-9]+", "-", lower).strip("-") or "creator"
 
 
-def compute_current_fajr_cycle() -> tuple[datetime.date, str]:
+def compute_current_fajr_cycle(tz_name: str | None = None) -> tuple[datetime.date, str]:
     """
-    Computes the active Fajr-to-Fajr cycle date (rolling over at 05:12 AM local server time)
-    and returns `(fajr_cycle_date, human_readable_next_reset_label)`.
+    Computes the active Fajr-to-Fajr cycle date in the caller's local IANA timezone
+    (falling back to server local/UTC only if `tz_name` is missing or invalid).
     """
-    now_local = timezone.localtime(timezone.now())
+    tzinfo = None
+    clean_tz = (tz_name or "").strip()
+    if clean_tz:
+        try:
+            tzinfo = ZoneInfo(clean_tz)
+        except ZoneInfoNotFoundError:
+            tzinfo = None
+
+    now_local = timezone.localtime(timezone.now(), timezone=tzinfo)
     today_fajr = now_local.replace(
         hour=FAJR_RESET_HOUR,
         minute=FAJR_RESET_MINUTE,
@@ -92,23 +86,160 @@ def compute_current_fajr_cycle() -> tuple[datetime.date, str]:
     delta = next_fajr - now_local
     hours_left = int(delta.total_seconds() // 3600)
     mins_left = int((delta.total_seconds() % 3600) // 60)
-    reset_label = f"Resets at Fajr (05:12 AM • in {hours_left}h {mins_left}m)"
+    reset_label = f"Resets daily at Fajr • in {hours_left}h {mins_left}m"
     return cycle_date, reset_label
 
 
-def get_or_create_fajr_watch_session(user) -> DailyWatchSession:
-    """Gets or creates the user's `DailyWatchSession` for the current Fajr cycle."""
-    cycle_date, _ = compute_current_fajr_cycle()
-    session_obj, _ = DailyWatchSession.objects.get_or_create(
-        user=user,
-        fajr_cycle_date=cycle_date,
-        defaults={
-            "watched_clip_ids": [],
-            "watched_count": 0,
-            "extra_quota_granted": 0,
-        },
-    )
-    return session_obj
+def get_or_create_fajr_watch_session(
+    user,
+    tz_name: str | None = None,
+    *,
+    for_update: bool = False,
+) -> DailyWatchSession:
+    """
+    Gets or creates the user's `DailyWatchSession` for the current Fajr cycle.
+    When `for_update=True` (must be called inside `transaction.atomic()`), locks the row
+    with `select_for_update()` so concurrent watch/extend/refresh requests never lose slots.
+    """
+    cycle_date, _ = compute_current_fajr_cycle(tz_name)
+    defaults = {
+        "session_deck_ids": [],
+        "watched_slot_indices": [],
+        "watched_clip_ids": [],
+        "watched_count": 0,
+        "extra_quota_granted": 0,
+    }
+    qs = DailyWatchSession.objects.select_for_update() if for_update else DailyWatchSession.objects
+    session_obj = qs.filter(user=user, fajr_cycle_date=cycle_date).first()
+    if session_obj is not None:
+        return session_obj
+    try:
+        with transaction.atomic():
+            return DailyWatchSession.objects.create(
+                user=user,
+                fajr_cycle_date=cycle_date,
+                **defaults,
+            )
+    except IntegrityError:
+        return qs.get(user=user, fajr_cycle_date=cycle_date)
+
+
+def _parse_watched_slots(raw_slots) -> set[int]:
+    parsed: set[int] = set()
+    if not isinstance(raw_slots, list):
+        return parsed
+    for val in raw_slots:
+        try:
+            idx = int(val)
+            if idx >= 0:
+                parsed.add(idx)
+        except (TypeError, ValueError):
+            continue
+    return parsed
+
+
+def _build_deck_ids(
+    existing_deck: list[str],
+    catalog_ids: list[str],
+    target_length: int,
+) -> list[str]:
+    """
+    Preserves existing ordered `existing_deck` slots and grows/trims cleanly to `target_length`.
+    Prioritizes unused catalog IDs first; if `target_length > len(catalog_ids)`, cycles through
+    `catalog_ids` while avoiding consecutive identical clips.
+    """
+    if not catalog_ids or target_length <= 0:
+        return []
+
+    valid_set = set(catalog_ids)
+    deck = [cid for cid in existing_deck if cid in valid_set]
+
+    if len(deck) > target_length:
+        return deck[:target_length]
+
+    used_set = set(deck)
+    for cid in catalog_ids:
+        if len(deck) >= target_length:
+            break
+        if cid not in used_set:
+            deck.append(cid)
+            used_set.add(cid)
+
+    cursor = 0
+    while len(deck) < target_length:
+        candidate = catalog_ids[cursor % len(catalog_ids)]
+        cursor += 1
+        if len(catalog_ids) > 1 and deck and deck[-1] == candidate:
+            candidate = catalog_ids[cursor % len(catalog_ids)]
+            cursor += 1
+        deck.append(candidate)
+
+    return deck
+
+
+def _sync_user_daily_deck(
+    session_obj: DailyWatchSession,
+    catalog_ids: list[str],
+    effective_limit: int,
+) -> tuple[list[str], set[int], int]:
+    """
+    Ensures `session_obj.session_deck_ids` has `max(0, effective_limit - carried_watched_count)`
+    ordered clip IDs and `watched_count == carried_watched_count + len(watched_slot_indices)`.
+    """
+    raw_deck = [str(cid) for cid in (session_obj.session_deck_ids or [])]
+    watched_slots = _parse_watched_slots(session_obj.watched_slot_indices)
+    legacy_watched_ids = [str(cid) for cid in (session_obj.watched_clip_ids or [])]
+    carried = max(0, int(getattr(session_obj, "carried_watched_count", 0) or 0))
+    deck_target_length = max(0, effective_limit - carried)
+    dirty = False
+
+    if deck_target_length == 0:
+        if raw_deck or watched_slots:
+            raw_deck = []
+            watched_slots = set()
+            dirty = True
+    elif not raw_deck and catalog_ids:
+        # Seamless migration for sessions started before `session_deck_ids` existed
+        seed_prefix = (
+            [cid for cid in legacy_watched_ids if cid in set(catalog_ids)]
+            if carried == 0
+            else []
+        )
+        raw_deck = _build_deck_ids(seed_prefix, catalog_ids, deck_target_length)
+        if carried == 0 and not watched_slots and int(session_obj.watched_count) > 0:
+            migrated_count = min(int(session_obj.watched_count), len(raw_deck))
+            watched_slots = set(range(migrated_count))
+        dirty = True
+    else:
+        next_deck = _build_deck_ids(raw_deck, catalog_ids, deck_target_length)
+        if next_deck != raw_deck:
+            raw_deck = next_deck
+            dirty = True
+
+    clamped_slots = {s for s in watched_slots if s < len(raw_deck)}
+    if clamped_slots != watched_slots:
+        watched_slots = clamped_slots
+        dirty = True
+
+    exact_watched_count = carried + len(watched_slots)
+    if int(session_obj.watched_count) != exact_watched_count:
+        session_obj.watched_count = exact_watched_count
+        dirty = True
+
+    if dirty:
+        session_obj.session_deck_ids = raw_deck
+        session_obj.watched_slot_indices = sorted(watched_slots)
+        session_obj.watched_count = exact_watched_count
+        session_obj.save(
+            update_fields=[
+                "session_deck_ids",
+                "watched_slot_indices",
+                "watched_count",
+                "updated_at",
+            ]
+        )
+
+    return raw_deck, watched_slots, carried
 
 
 def _file_chunk_iterator(
@@ -139,6 +270,24 @@ def stream_video_byte_range(request: HttpRequest, filename: str):
     safe_name = os.path.basename(filename)
     if safe_name != filename or ".." in safe_name:
         raise Http404("Invalid media filename.")
+
+    # Approval gate: only stream files belonging to an APPROVED clip (or to the clip's own uploader / staff)
+    matching_clips = Clip.objects.filter(video_url__endswith=safe_name)
+    has_approved = matching_clips.filter(
+        verification_status=Clip.VerificationStatus.APPROVED
+    ).exists()
+    if not has_approved:
+        requester = get_optional_user(request)
+        can_preview_unapproved = bool(
+            requester
+            and (
+                requester.is_staff
+                or requester.is_superuser
+                or matching_clips.filter(creator=requester).exists()
+            )
+        )
+        if not can_preview_unapproved:
+            raise Http404("Requested video is not publicly available.")
 
     media_videos_dir = Path(settings.MEDIA_ROOT) / "videos"
     file_path = media_videos_dir / safe_name
@@ -191,21 +340,24 @@ def stream_video_byte_range(request: HttpRequest, filename: str):
 def get_home_feed(
     request: HttpRequest,
     tab: Literal["explore", "following"] = "explore",
-    guest_extra_quota: int = 0,
-    guest_watched_count: int = 0,
+    cursor: int | None = None,
+    limit: int = DEFAULT_PAGE_SIZE,
     focus_clip_id: str = "",
+    refresh_seed: int | None = None,
+    tz: str = "",
 ):
     """
-    Returns the finite daily Reels feed from `Clip` rows stored in the database.
-    - Reads/writes the authenticated user's real `DailyWatchSession` for the current Fajr cycle,
-      prioritizing unwatched clips and capping returned clips to `remaining_today = effective_limit - watched_today`.
-    - If a user increases their `daily_watch_limit` (e.g. 20 -> 30 or 50) or extends (+10), `remaining_today`
-      becomes > 0 and clips are unlocked immediately (cycling catalog items if unwatched items are fewer than `remaining_today`).
-    - Supports `focus_clip_id` so tapping a clip from `/saved`, `/library`, or `/profile` plays that exact clip first.
+    Returns a paginated 10-item slice (`limit=10`, `cursor` -> `next_cursor`, `has_more`)
+    of today's persisted finite Daily Deck (`DailyWatchSession.session_deck_ids`).
+    - Hydrates ONLY the clips needed for the current page (never loads the entire catalog).
+    - Enforces finite limits across both `explore` and `following` tabs and caps guests server-side.
+    - Respects the caller's IANA timezone (`tz`) for Fajr reset boundaries.
     """
-    cycle_date, reset_label = compute_current_fajr_cycle()
+    cycle_date, reset_label = compute_current_fajr_cycle(tz)
     max_cap = getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 120)
     cdn_configured = bool(getattr(settings, "BARAKAH_CDN_BASE_URL", ""))
+    safe_limit = max(1, min(int(limit), 20))
+    clean_focus_id = focus_clip_id.strip()
 
     if tab == "following":
         user = require_authenticated_user(request)
@@ -214,18 +366,15 @@ def get_home_feed(
 
     liked_clip_ids: set[str] = set()
     saved_clip_ids: set[str] = set()
+    reshared_clip_ids: set[str] = set()
     followed_creator_ids: set = set()
-    followed_slugs: set[str] = set()
-    followed_names: list[str] = []
-    watched_clip_ids: list[str] = []
 
     if user:
-        watch_session = get_or_create_fajr_watch_session(user)
+        watch_session = get_or_create_fajr_watch_session(user, tz_name=tz)
         daily_limit = int(user.daily_watch_limit)
-        extra_quota = int(watch_session.extra_quota_granted)
-        effective_limit = watch_session.effective_limit
-        watched_clip_ids = [str(cid) for cid in (watch_session.watched_clip_ids or [])]
-        watched_today = int(watch_session.watched_count)
+        extra_quota = min(int(watch_session.extra_quota_granted), MAX_DAILY_EXTRA_QUOTA)
+        effective_limit = daily_limit + extra_quota
+        can_extend_today = extra_quota < MAX_DAILY_EXTRA_QUOTA
 
         liked_clip_ids = {
             str(cid)
@@ -239,33 +388,176 @@ def get_home_feed(
                 "clip_id", flat=True
             )
         }
-        follows = list(
-            CreatorFollow.objects.filter(follower=user).select_related("creator")
+        reshared_clip_ids = {
+            str(cid)
+            for cid in ClipReshare.objects.filter(user=user).values_list(
+                "clip_id", flat=True
+            )
+        }
+        followed_creator_ids = set(
+            CreatorFollow.objects.filter(follower=user).values_list(
+                "creator_id", flat=True
+            )
         )
-        for rel in follows:
-            followed_creator_ids.add(rel.creator_id)
-            followed_slugs.add(rel.creator.username.lower())
-            if rel.creator.full_name:
-                followed_names.append(rel.creator.full_name)
     else:
+        watch_session = None
         daily_limit = getattr(settings, "BARAKAH_DEFAULT_DAILY_WATCH_LIMIT", 20)
-        extra_quota = max(0, min(int(guest_extra_quota), 200))
-        effective_limit = daily_limit + extra_quota
-        watched_today = max(0, int(guest_watched_count))
+        # Guests cannot invent arbitrary quotas from client query params
+        extra_quota = 0
+        effective_limit = daily_limit
+        can_extend_today = False
 
+    base_approved_qs = (
+        Clip.objects.filter(
+            verification_status=Clip.VerificationStatus.APPROVED,
+            format=Clip.FormatChoices.REEL,
+        )
+        .exclude(video_url="")
+        .order_by("-created_at")
+    )
+
+    if tab == "following":
+        watched_today = int(watch_session.watched_count) if watch_session else 0
+        remaining = max(0, effective_limit - watched_today)
+        if remaining == 0 and not clean_focus_id:
+            return FiniteFeedResponse(
+                tab=tab,
+                daily_limit=daily_limit,
+                extra_quota_granted=extra_quota,
+                max_daily_extra_quota=MAX_DAILY_EXTRA_QUOTA,
+                can_extend_today=can_extend_today,
+                effective_limit=effective_limit,
+                watched_today=watched_today,
+                carried_watched_count=0,
+                remaining_today=0,
+                total_deck_count=0,
+                cursor=0,
+                next_cursor=None,
+                has_more=False,
+                resume_slot_index=0,
+                initial_local_index=0,
+                is_caught_up=True,
+                fajr_cycle_date=cycle_date.isoformat(),
+                cdn_enabled=cdn_configured,
+                max_clip_duration_seconds=max_cap,
+                reset_time_label=reset_label,
+                clips=[],
+            )
+        if not followed_creator_ids:
+            return FiniteFeedResponse(
+                tab=tab,
+                daily_limit=daily_limit,
+                extra_quota_granted=extra_quota,
+                max_daily_extra_quota=MAX_DAILY_EXTRA_QUOTA,
+                can_extend_today=can_extend_today,
+                effective_limit=effective_limit,
+                watched_today=watched_today,
+                carried_watched_count=0,
+                remaining_today=remaining,
+                total_deck_count=0,
+                cursor=0,
+                next_cursor=None,
+                has_more=False,
+                resume_slot_index=0,
+                initial_local_index=0,
+                is_caught_up=False,
+                fajr_cycle_date=cycle_date.isoformat(),
+                cdn_enabled=cdn_configured,
+                max_clip_duration_seconds=max_cap,
+                reset_time_label=reset_label,
+                clips=[],
+            )
+        followed_ids = [
+            str(cid)
+            for cid in base_approved_qs.filter(
+                creator_id__in=followed_creator_ids
+            ).values_list("id", flat=True)[: max(effective_limit, 60)]
+        ]
+        if refresh_seed is not None and len(followed_ids) > 1:
+            rng = random.Random(int(refresh_seed))
+            rng.shuffle(followed_ids)
+        deck_ids = followed_ids[:remaining]
+        watched_slots: set[int] = set()
+        carried_watched = 0
+    else:
+        # Query ONLY UUIDs (never hydrate full Clip rows for the whole catalog)
+        catalog_ids = [
+            str(cid)
+            for cid in base_approved_qs.values_list("id", flat=True)[
+                : max(effective_limit * 3, 150)
+            ]
+        ]
+
+        if watch_session:
+            with transaction.atomic():
+                locked_session = get_or_create_fajr_watch_session(
+                    user, tz_name=tz, for_update=True
+                )
+                deck_ids, watched_slots, carried_watched = _sync_user_daily_deck(
+                    locked_session,
+                    catalog_ids=catalog_ids,
+                    effective_limit=effective_limit,
+                )
+                watched_today = carried_watched + len(watched_slots)
+        else:
+            if refresh_seed is not None and len(catalog_ids) > 1:
+                rng = random.Random(int(refresh_seed))
+                rng.shuffle(catalog_ids)
+            carried_watched = 0
+            deck_ids = _build_deck_ids([], catalog_ids, effective_limit)
+            watched_slots = set()
+            watched_today = 0
+
+    # Optional deep-link override (`/feed?clip=<id>`) — strictly APPROVED clips (or uploader/staff)
+    focus_uuid = parse_uuid_or_none(clean_focus_id) if clean_focus_id else None
+    if focus_uuid:
+        focused_qs = Clip.objects.filter(id=focus_uuid).exclude(video_url="")
+        if not (user and (user.is_staff or user.is_superuser)):
+            if user:
+                from django.db.models import Q
+
+                focused_qs = focused_qs.filter(
+                    Q(verification_status=Clip.VerificationStatus.APPROVED)
+                    | Q(creator=user)
+                )
+            else:
+                focused_qs = focused_qs.filter(
+                    verification_status=Clip.VerificationStatus.APPROVED
+                )
+        focused = focused_qs.only("id").first()
+        if focused:
+            fid = str(focused.id)
+            if not deck_ids or deck_ids[0] != fid:
+                deck_ids = [fid] + [cid for cid in deck_ids if cid != fid]
+                deck_ids = deck_ids[: max(1, effective_limit)]
+
+    total_deck_count = len(deck_ids)
     remaining = max(0, effective_limit - watched_today)
-    clean_focus_id = focus_clip_id.strip()
+    resume_slot_index = next(
+        (i for i in range(total_deck_count) if i not in watched_slots),
+        total_deck_count,
+    )
 
-    # If a user specifically tapped a clip from Saved/Library (`focus_clip_id`), allow playing it even if caught up;
-    # otherwise enforce the finite daily quota strictly when `remaining == 0`.
-    if remaining == 0 and not clean_focus_id:
+    if (
+        not clean_focus_id
+        and (remaining == 0 or (total_deck_count > 0 and resume_slot_index >= total_deck_count))
+    ):
         return FiniteFeedResponse(
             tab=tab,
             daily_limit=daily_limit,
             extra_quota_granted=extra_quota,
+            max_daily_extra_quota=MAX_DAILY_EXTRA_QUOTA,
+            can_extend_today=can_extend_today,
             effective_limit=effective_limit,
             watched_today=watched_today,
+            carried_watched_count=carried_watched,
             remaining_today=0,
+            total_deck_count=total_deck_count,
+            cursor=total_deck_count,
+            next_cursor=None,
+            has_more=False,
+            resume_slot_index=total_deck_count,
+            initial_local_index=0,
             is_caught_up=True,
             fajr_cycle_date=cycle_date.isoformat(),
             cdn_enabled=cdn_configured,
@@ -274,86 +566,42 @@ def get_home_feed(
             clips=[],
         )
 
-    # Base queryset: only APPROVED vertical Reels that actually have a stored video_url
-    base_qs = (
-        Clip.objects.filter(
-            verification_status=Clip.VerificationStatus.APPROVED,
-            format=Clip.FormatChoices.REEL,
-        )
-        .exclude(video_url="")
-        .select_related("creator")
-    )
-
-    # Real `Following` tab filter: only clips uploaded by creators the user actually follows
-    if tab == "following":
-        if not followed_creator_ids:
-            return FiniteFeedResponse(
-                tab=tab,
-                daily_limit=daily_limit,
-                extra_quota_granted=extra_quota,
-                effective_limit=effective_limit,
-                watched_today=watched_today,
-                remaining_today=remaining,
-                is_caught_up=False,
-                fajr_cycle_date=cycle_date.isoformat(),
-                cdn_enabled=cdn_configured,
-                max_clip_duration_seconds=max_cap,
-                reset_time_label=reset_label,
-                clips=[],
+    # Determine paginated 10-item window (`start_idx .. end_idx`)
+    if cursor is None:
+        if clean_focus_id or resume_slot_index < safe_limit:
+            start_idx = 0
+        else:
+            start_idx = min(
+                max(0, resume_slot_index - 2),
+                max(0, total_deck_count - safe_limit),
             )
-        base_qs = base_qs.filter(creator_id__in=followed_creator_ids)
+    else:
+        start_idx = max(0, min(int(cursor), total_deck_count))
 
-    target_slots = max(1, remaining) if clean_focus_id else remaining
-
-    # 1. Prioritize unwatched clips first
-    unwatched_qs = base_qs.exclude(id__in=watched_clip_ids) if watched_clip_ids else base_qs
-    selected_clips: list[Clip] = list(unwatched_qs.order_by("-created_at")[:target_slots])
-
-    # 2. If the user raised their daily limit (e.g. 20 -> 30 or 50) or tapped '+10 clips' and our DB catalog
-    #    has fewer unwatched clips than `target_slots`, fill remaining slots from `base_qs` WITHOUT ever
-    #    duplicating a clip ID inside the same response. (On `following`, only recycle if zero unwatched remain.)
-    should_recycle_catalog = (
-        len(selected_clips) < target_slots
-        and (tab == "explore" or len(selected_clips) == 0)
+    end_idx = min(start_idx + safe_limit, total_deck_count)
+    has_more = end_idx < total_deck_count
+    next_cursor = end_idx if has_more else None
+    initial_local_index = (
+        0
+        if clean_focus_id
+        else max(0, min(resume_slot_index - start_idx, max(0, (end_idx - start_idx) - 1)))
     )
-    if should_recycle_catalog:
-        already_picked_ids = {c.id for c in selected_clips}
-        all_catalog = list(base_qs.order_by("created_at"))
-        if all_catalog:
-            # Rotate starting offset by `watched_today` so successive '+10 clips' extensions
-            # serve fresh slices of the catalog (e.g. 0..9 first, then 10..19 next)
-            offset = watched_today % len(all_catalog)
-            rotated_catalog = all_catalog[offset:] + all_catalog[:offset]
-            for candidate in rotated_catalog:
-                if len(selected_clips) >= target_slots:
-                    break
-                if candidate.id not in already_picked_ids:
-                    selected_clips.append(candidate)
-                    already_picked_ids.add(candidate.id)
 
-    # 3. If `focus_clip_id` was passed (e.g. from /saved or /library), place that exact clip at index 0
-    if clean_focus_id:
-        focused = Clip.objects.filter(id=clean_focus_id).select_related("creator").first()
-        if focused and focused.video_url:
-            selected_clips = [focused] + [c for c in selected_clips if str(c.id) != str(focused.id)]
-            selected_clips = selected_clips[:target_slots]
-
-    # Final strict uniqueness guard so `clips` never contains duplicate UUIDs
-    seen_clip_ids: set[str] = set()
-    approved_clips: list[Clip] = []
-    for clip_item in selected_clips:
-        cid_str = str(clip_item.id)
-        if cid_str not in seen_clip_ids:
-            seen_clip_ids.add(cid_str)
-            approved_clips.append(clip_item)
+    # Hydrate ONLY the <=10 Clip rows for this page!
+    page_ids = list(dict.fromkeys(deck_ids[start_idx:end_idx]))
+    page_clips = Clip.objects.filter(id__in=page_ids).select_related("creator")
+    clip_lookup = {str(c.id): c for c in page_clips}
 
     serialized_clips: list[FeedClipSchema] = []
-    for clip in approved_clips:
-        resolved_video = resolve_cdn_video_url(clip.video_url, request=request)
+    for slot_i in range(start_idx, end_idx):
+        cid = deck_ids[slot_i]
+        clip = clip_lookup.get(cid)
+        if not clip:
+            continue
+        resolved_video = resolve_cdn_video_url(clip.resolved_video_url, request=request)
         if not resolved_video:
             continue
 
-        cid = str(clip.id)
         uploader_name = (
             (clip.creator.full_name or clip.creator.username)
             if clip.creator
@@ -364,9 +612,7 @@ def get_home_feed(
             if clip.creator
             else slugify_scholar_name(clip.scholar_name)
         )
-        uploader_avatar = (
-            (clip.creator.avatar_url or "").strip() if clip.creator else ""
-        )
+        uploader_avatar = clean_avatar_url(clip.creator.avatar_url) if clip.creator else ""
         uploader_institute = (
             (clip.creator.institution or "").strip() if clip.creator else ""
         )
@@ -376,25 +622,30 @@ def get_home_feed(
             if raw_speaker and raw_speaker.lower() != uploader_name.strip().lower()
             else ""
         )
-
         tags = (
             [str(t) for t in clip.topic_tags if str(t).strip()]
             if isinstance(clip.topic_tags, list)
             else []
         )
-        is_creator_followed = clip.creator_id in followed_creator_ids
+        topic_label = (clip.category_label or clip.filter_key or "Tadabbur").split("•")[0].strip()
 
         serialized_clips.append(
             FeedClipSchema(
                 id=cid,
+                slot_index=slot_i,
                 title=clip.title or clip.caption[:60],
                 video_src=resolved_video,
                 cdn_video_src=resolved_video,
-                poster_url=resolve_cdn_poster_url(clip.poster_url),
+                poster_url=resolve_cdn_poster_url(clip.resolved_poster_url),
                 scholar=uploader_name,
                 scholar_slug=uploader_slug,
                 speaker_citation=speaker_citation,
-                uploader_email=clip.creator.email if clip.creator else "",
+                topic_label=topic_label,
+                is_own_upload=bool(user and clip.creator_id == user.id),
+                is_verified=bool(
+                    clip.verification_status == Clip.VerificationStatus.APPROVED
+                    and ((clip.creator and clip.creator.is_verified_creator) or clip.verified_at is not None)
+                ),
                 institute=uploader_institute,
                 avatar=uploader_avatar,
                 arabic_ayah=(clip.arabic_ayah or "").strip(),
@@ -407,7 +658,8 @@ def get_home_feed(
                 reshares_count=clip.reshares_count,
                 is_liked=cid in liked_clip_ids,
                 is_saved=cid in saved_clip_ids,
-                is_following=is_creator_followed,
+                is_reshared=cid in reshared_clip_ids,
+                is_following=clip.creator_id in followed_creator_ids,
                 duration_seconds=min(clip.duration_seconds, max_cap),
                 max_duration_seconds=max_cap,
             )
@@ -417,10 +669,19 @@ def get_home_feed(
         tab=tab,
         daily_limit=daily_limit,
         extra_quota_granted=extra_quota,
+        max_daily_extra_quota=MAX_DAILY_EXTRA_QUOTA,
+        can_extend_today=can_extend_today,
         effective_limit=effective_limit,
         watched_today=watched_today,
+        carried_watched_count=carried_watched,
         remaining_today=remaining,
-        is_caught_up=(remaining == 0 and not clean_focus_id),
+        total_deck_count=total_deck_count,
+        cursor=start_idx,
+        next_cursor=next_cursor,
+        has_more=has_more,
+        resume_slot_index=resume_slot_index,
+        initial_local_index=initial_local_index,
+        is_caught_up=False,
         fajr_cycle_date=cycle_date.isoformat(),
         cdn_enabled=cdn_configured,
         max_clip_duration_seconds=max_cap,
@@ -431,14 +692,30 @@ def get_home_feed(
 
 @feed_router.post("/watched/{clip_id}")
 @rate_limit("feed_mark_watched", limit=120, window_seconds=60)
-def mark_clip_watched(request: HttpRequest, clip_id: str):
+def mark_clip_watched(
+    request: HttpRequest,
+    clip_id: str,
+    slot_index: int | None = None,
+    tz: str = "",
+):
     """
-    Records that a clip was watched during today's Fajr cycle:
-    - Increments `Clip.views_count` in the database.
-    - Appends `clip_id` to `DailyWatchSession.watched_clip_ids` and increments `watched_count`
-      so both unique watches and unlocked extra-quota views advance smoothly up to `effective_limit`.
+    Marks a specific Daily Deck `slot_index` completed for today's Fajr session inside
+    a row-locked database transaction so concurrent requests can never lose watched slots:
+    - Returns 404 for malformed or non-approved clip IDs.
+    - Never lets unauthenticated callers inflate `views_count`, and deduplicates authenticated views per day.
     """
-    clip = Clip.objects.filter(id=clip_id).first()
+    clip_uuid = parse_uuid_or_none(clip_id)
+    if clip_uuid is None:
+        raise StructuredAPIError(
+            status_code=404,
+            code="CLIP_NOT_FOUND",
+            message="Clip not found.",
+        )
+
+    clip = Clip.objects.filter(
+        id=clip_uuid,
+        verification_status=Clip.VerificationStatus.APPROVED,
+    ).first()
     if not clip:
         raise StructuredAPIError(
             status_code=404,
@@ -446,72 +723,248 @@ def mark_clip_watched(request: HttpRequest, clip_id: str):
             message="Clip not found.",
         )
 
-    Clip.objects.filter(id=clip.id).update(views_count=F("views_count") + 1)
-
     user = get_optional_user(request)
     if not user:
         return {
             "status": "ok",
             "authenticated": False,
             "clip_id": str(clip.id),
+            "slot_index": slot_index,
         }
 
-    session_obj = get_or_create_fajr_watch_session(user)
-    watched_ids = [str(cid) for cid in (session_obj.watched_clip_ids or [])]
     cid_str = str(clip.id)
-    if cid_str not in watched_ids:
-        watched_ids.append(cid_str)
-    session_obj.watched_clip_ids = watched_ids
-    session_obj.watched_count = int(session_obj.watched_count) + 1
-    session_obj.save(update_fields=["watched_clip_ids", "watched_count", "updated_at"])
+    cycle_date, _ = compute_current_fajr_cycle(tz)
 
-    remaining = max(0, session_obj.effective_limit - session_obj.watched_count)
+    with transaction.atomic():
+        session_obj = get_or_create_fajr_watch_session(user, tz_name=tz, for_update=True)
+        catalog_ids = [
+            str(cid)
+            for cid in Clip.objects.filter(
+                verification_status=Clip.VerificationStatus.APPROVED,
+                format=Clip.FormatChoices.REEL,
+            )
+            .exclude(video_url="")
+            .order_by("-created_at")
+            .values_list("id", flat=True)[: max(session_obj.effective_limit * 3, 150)]
+        ]
+        deck_ids, watched_slots, carried = _sync_user_daily_deck(
+            session_obj,
+            catalog_ids=catalog_ids,
+            effective_limit=session_obj.effective_limit,
+        )
+
+        target_slot: int | None = None
+        if slot_index is not None and 0 <= int(slot_index) < len(deck_ids):
+            target_slot = int(slot_index)
+        else:
+            for idx, d_cid in enumerate(deck_ids):
+                if d_cid == cid_str and idx not in watched_slots:
+                    target_slot = idx
+                    break
+            if target_slot is None:
+                for idx, d_cid in enumerate(deck_ids):
+                    if d_cid == cid_str:
+                        target_slot = idx
+                        break
+
+        already_counted = target_slot is None or target_slot in watched_slots
+        if target_slot is not None and not already_counted:
+            watched_slots.add(target_slot)
+            watched_ids = [str(x) for x in (session_obj.watched_clip_ids or [])]
+            if cid_str not in watched_ids:
+                watched_ids.append(cid_str)
+            session_obj.watched_clip_ids = watched_ids
+            session_obj.watched_slot_indices = sorted(watched_slots)
+            session_obj.watched_count = carried + len(watched_slots)
+            session_obj.save(
+                update_fields=[
+                    "watched_clip_ids",
+                    "watched_slot_indices",
+                    "watched_count",
+                    "updated_at",
+                ]
+            )
+
+        # Count at most 1 view per authenticated user per clip per Fajr day (never unauthenticated)
+        view_dedup_key = f"barakah:clip_view:{user.id}:{clip.id}:{cycle_date.isoformat()}"
+        if not already_counted or cache.add(view_dedup_key, 1, timeout=86400):
+            cache.set(view_dedup_key, 1, timeout=86400)
+            Clip.objects.filter(id=clip.id).update(views_count=F("views_count") + 1)
+
+        watched_today = session_obj.watched_count
+        effective_limit = session_obj.effective_limit
+        is_caught_up = session_obj.is_caught_up
+
+    remaining = max(0, effective_limit - watched_today)
     return {
         "status": "ok",
         "authenticated": True,
         "clip_id": cid_str,
-        "watched_today": session_obj.watched_count,
-        "effective_limit": session_obj.effective_limit,
+        "slot_index": target_slot,
+        "already_counted": already_counted,
+        "watched_today": watched_today,
+        "effective_limit": effective_limit,
         "remaining_today": remaining,
-        "is_caught_up": session_obj.is_caught_up,
+        "is_caught_up": is_caught_up,
     }
 
 
 @feed_router.post("/extend")
 @rate_limit("feed_extend", limit=20, window_seconds=60)
-def extend_daily_watch_session(request: HttpRequest, extra_clips: int = 10):
+def extend_daily_watch_session(
+    request: HttpRequest,
+    extra_clips: int = 10,
+    tz: str = "",
+):
     """
-    Persists `+10` intentional clips onto today's `DailyWatchSession.extra_quota_granted`
-    when a user taps 'Watch 10 more clips today' on the All Caught Up screen.
-    Always unlocks `safe_extra` clips above `max(effective_limit, watched_count)` so the user
-    immediately gets 10 playable clips even if they previously lowered their daily limit.
+    Appends up to `+10` extra slots onto today's `DailyWatchSession` inside a row-locked
+    transaction, strictly capped at `MAX_DAILY_EXTRA_QUOTA` (+20 extra clips per Fajr cycle).
     """
-    safe_extra = max(1, min(int(extra_clips), 30))
-    user = get_optional_user(request)
-    if not user:
-        return {
-            "status": "extended",
-            "authenticated": False,
-            "extra_clips_added": safe_extra,
-        }
+    user = require_authenticated_user(request)
+    safe_extra = max(1, min(int(extra_clips), 10))
 
-    session_obj = get_or_create_fajr_watch_session(user)
-    base_ceiling = max(int(session_obj.effective_limit), int(session_obj.watched_count))
-    target_effective = base_ceiling + safe_extra
-    session_obj.extra_quota_granted = max(
-        0, target_effective - int(user.daily_watch_limit)
-    )
-    session_obj.save(update_fields=["extra_quota_granted", "updated_at"])
+    with transaction.atomic():
+        session_obj = get_or_create_fajr_watch_session(user, tz_name=tz, for_update=True)
+        current_extra = int(session_obj.extra_quota_granted)
+        remaining_extendable = max(0, MAX_DAILY_EXTRA_QUOTA - current_extra)
+        if remaining_extendable <= 0:
+            raise StructuredAPIError(
+                status_code=400,
+                code="DAILY_EXTENSION_LIMIT_REACHED",
+                message=(
+                    f"You've already unlocked the maximum +{MAX_DAILY_EXTRA_QUOTA} extra clips for today. "
+                    "Your mindful feed resets at Fajr."
+                ),
+            )
 
-    remaining = max(0, session_obj.effective_limit - session_obj.watched_count)
+        granted = min(safe_extra, remaining_extendable)
+        session_obj.extra_quota_granted = current_extra + granted
+        session_obj.save(update_fields=["extra_quota_granted", "updated_at"])
+
+        catalog_ids = [
+            str(cid)
+            for cid in Clip.objects.filter(
+                verification_status=Clip.VerificationStatus.APPROVED,
+                format=Clip.FormatChoices.REEL,
+            )
+            .exclude(video_url="")
+            .order_by("-created_at")
+            .values_list("id", flat=True)[: max(session_obj.effective_limit * 2, 120)]
+        ]
+        deck_ids, watched_slots, carried = _sync_user_daily_deck(
+            session_obj,
+            catalog_ids=catalog_ids,
+            effective_limit=session_obj.effective_limit,
+        )
+
+        watched_total = carried + len(watched_slots)
+        effective_limit = session_obj.effective_limit
+        extra_granted_total = session_obj.extra_quota_granted
+        is_caught_up = session_obj.is_caught_up
+
+    remaining = max(0, effective_limit - watched_total)
     return {
         "status": "extended",
         "authenticated": True,
         "user": user.username,
-        "extra_clips_added": safe_extra,
-        "extra_quota_granted": session_obj.extra_quota_granted,
-        "effective_limit": session_obj.effective_limit,
-        "watched_today": session_obj.watched_count,
+        "extra_clips_added": granted,
+        "extra_quota_granted": extra_granted_total,
+        "max_daily_extra_quota": MAX_DAILY_EXTRA_QUOTA,
+        "can_extend_today": extra_granted_total < MAX_DAILY_EXTRA_QUOTA,
+        "effective_limit": effective_limit,
+        "total_deck_count": len(deck_ids),
+        "watched_today": watched_total,
         "remaining_today": remaining,
-        "is_caught_up": session_obj.is_caught_up,
+        "is_caught_up": is_caught_up,
+    }
+
+
+@feed_router.post("/refresh")
+@rate_limit("feed_refresh", limit=30, window_seconds=60)
+def refresh_daily_feed(
+    request: HttpRequest,
+    tab: Literal["explore", "following"] = "explore",
+    tz: str = "",
+):
+    """
+    Pull-to-Refresh at the top of the Home Feed (inside a row-locked transaction):
+    - Costs 0 daily quota: preserves `watched_today` cleanly by banking completed slots into
+      `carried_watched_count` and rotating the remaining unwatched slots with fresh, unseen clips first.
+    - Guarantees the new slot 0 differs from the previous top clip whenever >= 2 clips exist.
+    """
+    refresh_seed = random.randint(1000, 999999)
+    user = get_optional_user(request)
+    if not user or tab == "following":
+        return {
+            "status": "refreshed",
+            "authenticated": bool(user),
+            "tab": tab,
+            "refresh_seed": refresh_seed,
+        }
+
+    with transaction.atomic():
+        session_obj = get_or_create_fajr_watch_session(user, tz_name=tz, for_update=True)
+        catalog_ids = [
+            str(cid)
+            for cid in Clip.objects.filter(
+                verification_status=Clip.VerificationStatus.APPROVED,
+                format=Clip.FormatChoices.REEL,
+            )
+            .exclude(video_url="")
+            .order_by("-created_at")
+            .values_list("id", flat=True)[: max(session_obj.effective_limit * 3, 150)]
+        ]
+        old_deck, watched_slots, carried = _sync_user_daily_deck(
+            session_obj,
+            catalog_ids=catalog_ids,
+            effective_limit=session_obj.effective_limit,
+        )
+
+        new_carried = carried + len(watched_slots)
+        remaining = max(0, session_obj.effective_limit - new_carried)
+        old_top_id = old_deck[0] if old_deck else ""
+
+        watched_id_set = {str(x) for x in (session_obj.watched_clip_ids or [])}
+        unseen_ids = [cid for cid in catalog_ids if cid not in watched_id_set]
+        seen_ids = [cid for cid in catalog_ids if cid in watched_id_set]
+        random.shuffle(unseen_ids)
+        random.shuffle(seen_ids)
+
+        fresh_pool = unseen_ids + seen_ids
+        if len(fresh_pool) > 1 and old_top_id and fresh_pool[0] == old_top_id:
+            for swap_idx in range(1, len(fresh_pool)):
+                if fresh_pool[swap_idx] != old_top_id:
+                    fresh_pool[0], fresh_pool[swap_idx] = (
+                        fresh_pool[swap_idx],
+                        fresh_pool[0],
+                    )
+                    break
+
+        new_deck = _build_deck_ids([], fresh_pool, remaining)
+        session_obj.session_deck_ids = new_deck
+        session_obj.carried_watched_count = new_carried
+        session_obj.watched_slot_indices = []
+        session_obj.watched_count = new_carried
+        session_obj.save(
+            update_fields=[
+                "session_deck_ids",
+                "carried_watched_count",
+                "watched_slot_indices",
+                "watched_count",
+                "updated_at",
+            ]
+        )
+        effective_limit = session_obj.effective_limit
+        is_caught_up = session_obj.is_caught_up
+
+    return {
+        "status": "refreshed",
+        "authenticated": True,
+        "tab": "explore",
+        "refresh_seed": refresh_seed,
+        "watched_today": new_carried,
+        "remaining_today": remaining,
+        "total_deck_count": len(new_deck),
+        "effective_limit": effective_limit,
+        "is_caught_up": is_caught_up,
     }

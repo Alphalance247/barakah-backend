@@ -4,23 +4,35 @@ Zero dummy thumbnails or pre-fabricated items: returns strictly what the authent
 """
 import uuid
 from django.conf import settings
-from django.db.models import F, Q
+from django.db import IntegrityError, transaction
+from django.db.models import F, Prefetch, Q
 from django.http import HttpRequest
+from django.utils import timezone
 from ninja import Router
 from apps.accounts.api import StructuredAPIError
-from apps.accounts.auth import require_authenticated_user
+from apps.accounts.auth import get_optional_user, require_authenticated_user
 from apps.accounts.models import CreatorFollow
 from apps.common.cdn import resolve_cdn_poster_url, resolve_cdn_video_url
 from apps.common.ratelimit import rate_limit
 from apps.common.realtime import get_events_since, publish_realtime_event
-from apps.common.validators import contains_profanity
+from apps.common.validators import clean_avatar_url, contains_profanity, parse_uuid_or_none
 from apps.content.models import Clip
-from apps.feed.api import SCHOLAR_AVATAR_MAP, slugify_scholar_name
+from apps.feed.api import slugify_scholar_name
 from apps.feed.schemas import FeedClipSchema
-from .models import ClipLike, Comment, Collection, SavedClip
+from .models import (
+    ClipLike,
+    ClipReshare,
+    Comment,
+    CommentLike,
+    CommentReport,
+    Collection,
+    SavedClip,
+)
 from .schemas import (
     CreateCommentInput,
+    CommentReplyOutput,
     CommentOutput,
+    ClipCommentsResponseSchema,
     CreateCollectionInput,
     SavedCollectionItemSchema,
     SavedReelItemSchema,
@@ -31,6 +43,25 @@ from .schemas import (
 
 interactions_router = Router()
 saved_router = Router()
+
+
+def _require_uuid(raw_id: str, code: str, message: str) -> uuid.UUID:
+    parsed = parse_uuid_or_none(raw_id)
+    if parsed is None:
+        raise StructuredAPIError(status_code=404, code=code, message=message)
+    return parsed
+
+
+def sync_clip_saves_count(clip_id) -> int:
+    """Recomputes exact distinct-user saves_count so collection add/remove never drifts."""
+    total = (
+        SavedClip.objects.filter(clip_id=clip_id)
+        .values("user_id")
+        .distinct()
+        .count()
+    )
+    Clip.objects.filter(id=clip_id).update(saves_count=total)
+    return total
 
 
 def _format_compact_views(views: int) -> str:
@@ -69,8 +100,8 @@ def _serialize_collection(
         if cid in seen_cids:
             continue
         seen_cids.add(cid)
-        poster = resolve_cdn_poster_url(item.clip.poster_url)
-        vid = resolve_cdn_video_url(item.clip.video_url, request=request)
+        poster = resolve_cdn_poster_url(item.clip.resolved_poster_url)
+        vid = resolve_cdn_video_url(item.clip.resolved_video_url, request=request)
         if poster:
             real_thumbs.append(poster)
         if vid:
@@ -124,8 +155,8 @@ def _serialize_saved_clip(
         top_right_icon="play_circle",
         meta_icon="schedule",
         meta_label=_format_duration_mmss(clip.duration_seconds),
-        image_url=resolve_cdn_poster_url(clip.poster_url),
-        video_url=resolve_cdn_video_url(clip.video_url, request=request),
+        image_url=resolve_cdn_poster_url(clip.resolved_poster_url),
+        video_url=resolve_cdn_video_url(clip.resolved_video_url, request=request),
         alt=f"{clip.title} uploaded by {uploader_name}",
         duration_seconds=clip.duration_seconds,
     )
@@ -149,9 +180,13 @@ def poll_realtime_events(
 @interactions_router.post("/clips/{clip_id}/like")
 @rate_limit("clip_like", limit=60, window_seconds=60)
 def toggle_clip_like(request, clip_id: str):
-    """Protected Endpoint: Toggles a heart like on a clip in the database and broadcasts a real-time event."""
+    """Protected Endpoint: Toggles a heart like on an APPROVED clip atomically (safe against double-taps)."""
     user = require_authenticated_user(request)
-    clip = Clip.objects.filter(id=clip_id).first()
+    clip_uuid = _require_uuid(clip_id, "CLIP_NOT_FOUND", "Clip not found.")
+    clip = Clip.objects.filter(
+        id=clip_uuid,
+        verification_status=Clip.VerificationStatus.APPROVED,
+    ).first()
     if not clip:
         raise StructuredAPIError(
             status_code=404,
@@ -159,45 +194,49 @@ def toggle_clip_like(request, clip_id: str):
             message="Clip not found.",
         )
 
-    existing = ClipLike.objects.filter(user=user, clip=clip).first()
-    if existing:
-        existing.delete()
-        Clip.objects.filter(id=clip.id, likes_count__gt=0).update(
-            likes_count=F("likes_count") - 1
-        )
-        is_liked = False
-    else:
-        ClipLike.objects.create(user=user, clip=clip)
-        Clip.objects.filter(id=clip.id).update(
-            likes_count=F("likes_count") + 1
-        )
-        is_liked = True
+    with transaction.atomic():
+        existing = ClipLike.objects.select_for_update().filter(user=user, clip=clip).first()
+        if existing:
+            existing.delete()
+            is_liked = False
+        else:
+            try:
+                with transaction.atomic():
+                    ClipLike.objects.create(user=user, clip=clip)
+            except IntegrityError:
+                pass
+            is_liked = True
 
-    clip.refresh_from_db(fields=["likes_count"])
+        live_likes = ClipLike.objects.filter(clip=clip).count()
+        Clip.objects.filter(id=clip.id).update(likes_count=live_likes)
+
+    # Never broadcast the liker's username to other users — only the aggregate count
     publish_realtime_event(
         event_type="clip_liked",
         clip_id=str(clip.id),
         payload={
             "clip_id": str(clip.id),
-            "likes_count": clip.likes_count,
-            "user": user.username,
-            "is_liked": is_liked,
+            "likes_count": live_likes,
         },
     )
     return {
         "status": "ok",
         "clip_id": str(clip.id),
-        "user": user.username,
         "is_liked": is_liked,
-        "likes_count": clip.likes_count,
+        "likes_count": live_likes,
     }
 
 
 @interactions_router.post("/clips/{clip_id}/reshare")
 @rate_limit("clip_reshare", limit=40, window_seconds=60)
 def reshare_clip(request, clip_id: str):
-    """Increments the clip's `reshares_count` in the database and broadcasts a real-time event."""
-    clip = Clip.objects.filter(id=clip_id).first()
+    """Protected Endpoint: Toggles a user's reshare on an APPROVED clip atomically (safe against double-taps)."""
+    user = require_authenticated_user(request)
+    clip_uuid = _require_uuid(clip_id, "CLIP_NOT_FOUND", "Clip not found.")
+    clip = Clip.objects.filter(
+        id=clip_uuid,
+        verification_status=Clip.VerificationStatus.APPROVED,
+    ).first()
     if not clip:
         raise StructuredAPIError(
             status_code=404,
@@ -205,64 +244,223 @@ def reshare_clip(request, clip_id: str):
             message="Clip not found.",
         )
 
-    Clip.objects.filter(id=clip.id).update(
-        reshares_count=F("reshares_count") + 1
-    )
-    clip.refresh_from_db(fields=["reshares_count"])
+    with transaction.atomic():
+        existing = ClipReshare.objects.select_for_update().filter(user=user, clip=clip).first()
+        if existing:
+            existing.delete()
+            is_reshared = False
+        else:
+            try:
+                with transaction.atomic():
+                    ClipReshare.objects.create(user=user, clip=clip)
+            except IntegrityError:
+                pass
+            is_reshared = True
+
+        live_reshares = ClipReshare.objects.filter(clip=clip).count()
+        Clip.objects.filter(id=clip.id).update(reshares_count=live_reshares)
+
     publish_realtime_event(
         event_type="clip_reshared",
         clip_id=str(clip.id),
         payload={
             "clip_id": str(clip.id),
-            "reshares_count": clip.reshares_count,
+            "reshares_count": live_reshares,
         },
     )
     return {
         "status": "ok",
         "clip_id": str(clip.id),
-        "reshares_count": clip.reshares_count,
+        "is_reshared": is_reshared,
+        "reshares_count": live_reshares,
     }
 
 
-@interactions_router.get("/clips/{clip_id}/comments", response=list[CommentOutput])
-@rate_limit("comments_read", limit=120, window_seconds=60)
-def list_clip_comments(request, clip_id: str):
-    """Public Endpoint: Returns real database comments for a clip (zero fabricated seed comments)."""
-    clip = Clip.objects.filter(id=clip_id).first()
-    if not clip:
-        return []
+def _format_relative_time_ago(dt) -> str:
+    if not dt:
+        return "Just now"
+    delta_secs = max(0, int((timezone.now() - dt).total_seconds()))
+    if delta_secs < 45:
+        return "Just now"
+    if delta_secs < 3600:
+        return f"{delta_secs // 60}m ago"
+    if delta_secs < 86400:
+        return f"{delta_secs // 3600}h ago"
+    if delta_secs < 86400 * 30:
+        return f"{delta_secs // 86400}d ago"
+    return dt.strftime("%b %d")
 
-    db_comments = list(
+
+def _recompute_clip_comments_count(clip_id) -> int:
+    total = Comment.objects.filter(
+        clip_id=clip_id,
+        is_hidden_by_moderation=False,
+    ).count()
+    Clip.objects.filter(id=clip_id).update(comments_count=total)
+    return total
+
+
+def _serialize_reply(
+    reply_obj: Comment,
+    clip_creator_id,
+    liked_ids: set[str],
+    current_user,
+) -> CommentReplyOutput:
+    rid = str(reply_obj.id)
+    can_del = bool(
+        current_user
+        and (
+            current_user.id == reply_obj.author_id
+            or current_user.id == clip_creator_id
+            or current_user.is_staff
+        )
+    )
+    return CommentReplyOutput(
+        id=rid,
+        parent_id=str(reply_obj.parent_id),
+        author=reply_obj.author.full_name or reply_obj.author.username,
+        author_username=reply_obj.author.username,
+        avatar=clean_avatar_url(reply_obj.author.avatar_url),
+        time_ago=_format_relative_time_ago(reply_obj.created_at),
+        created_at_iso=reply_obj.created_at.isoformat(),
+        text=reply_obj.text,
+        likes=reply_obj.likes_count,
+        is_liked=rid in liked_ids,
+        is_verified=reply_obj.author.is_verified_creator,
+        is_creator_author=reply_obj.author_id == clip_creator_id,
+        can_delete=can_del,
+    )
+
+
+def _serialize_comment(
+    comment_obj: Comment,
+    clip_creator_id,
+    liked_ids: set[str],
+    current_user,
+    replies_list: list[Comment] | None = None,
+) -> CommentOutput:
+    cid = str(comment_obj.id)
+    is_clip_owner = bool(current_user and current_user.id == clip_creator_id)
+    can_del = bool(
+        current_user
+        and (
+            current_user.id == comment_obj.author_id
+            or is_clip_owner
+            or current_user.is_staff
+        )
+    )
+    serialized_replies = [
+        _serialize_reply(r, clip_creator_id, liked_ids, current_user)
+        for r in (replies_list or [])
+    ]
+    return CommentOutput(
+        id=cid,
+        parent_id=str(comment_obj.parent_id) if comment_obj.parent_id else None,
+        author=comment_obj.author.full_name or comment_obj.author.username,
+        author_username=comment_obj.author.username,
+        avatar=clean_avatar_url(comment_obj.author.avatar_url),
+        time_ago=_format_relative_time_ago(comment_obj.created_at),
+        created_at_iso=comment_obj.created_at.isoformat(),
+        text=comment_obj.text,
+        likes=comment_obj.likes_count,
+        is_liked=cid in liked_ids,
+        is_pinned=comment_obj.is_pinned,
+        is_verified=comment_obj.author.is_verified_creator,
+        is_creator_author=comment_obj.author_id == clip_creator_id,
+        can_delete=can_del,
+        can_pin=(is_clip_owner or bool(current_user and current_user.is_staff))
+        and comment_obj.parent_id is None,
+        reply_count=len(serialized_replies),
+        replies=serialized_replies,
+    )
+
+
+@interactions_router.get(
+    "/clips/{clip_id}/comments",
+    response=ClipCommentsResponseSchema,
+)
+@rate_limit("comments_read", limit=120, window_seconds=60)
+def list_clip_comments(request: HttpRequest, clip_id: str):
+    """
+    Public/Optional-Auth Endpoint: Returns real database top-level comments + threaded replies,
+    user like states, pin/delete permissions, and exact `total_comments_count` (zero dummy data).
+    """
+    clip_uuid = _require_uuid(clip_id, "CLIP_NOT_FOUND", "Clip not found.")
+    clip = Clip.objects.filter(
+        id=clip_uuid,
+        verification_status=Clip.VerificationStatus.APPROVED,
+    ).first()
+    if not clip:
+        raise StructuredAPIError(
+            status_code=404,
+            code="CLIP_NOT_FOUND",
+            message="Clip not found.",
+        )
+
+    current_user = get_optional_user(request)
+    liked_ids: set[str] = set()
+    if current_user:
+        liked_ids = {
+            str(cid)
+            for cid in CommentLike.objects.filter(
+                user=current_user,
+                comment__clip_id=clip.id,
+            ).values_list("comment_id", flat=True)
+        }
+
+    visible_replies_qs = (
+        Comment.objects.filter(is_hidden_by_moderation=False)
+        .select_related("author")
+        .order_by("created_at")
+    )
+    top_comments = list(
         Comment.objects.filter(
             clip=clip,
+            parent__isnull=True,
             is_hidden_by_moderation=False,
         )
         .select_related("author")
-        .order_by("-is_pinned", "-created_at")[:50]
+        .prefetch_related(Prefetch("replies", queryset=visible_replies_qs, to_attr="visible_replies"))
+        .order_by("-is_pinned", "-created_at")[:80]
     )
-    return [
-        CommentOutput(
-            id=str(c.id),
-            author=c.author.full_name or c.author.username,
-            author_username=c.author.username,
-            avatar=c.author.avatar_url or "",
-            time_ago="Pinned by Speaker" if c.is_pinned else "Recently",
-            text=c.text,
-            likes=c.likes_count,
-            is_pinned=c.is_pinned,
-            is_verified=c.author.is_verified_creator,
-            reply_count=c.replies.count(),
+
+    serialized = [
+        _serialize_comment(
+            c,
+            clip_creator_id=clip.creator_id,
+            liked_ids=liked_ids,
+            current_user=current_user,
+            replies_list=getattr(c, "visible_replies", []),
         )
-        for c in db_comments
+        for c in top_comments
     ]
+
+    total_count = _recompute_clip_comments_count(clip.id)
+    return ClipCommentsResponseSchema(
+        clip_id=str(clip.id),
+        allow_tadabbur=clip.allow_tadabbur,
+        total_comments_count=total_count,
+        is_clip_owner=bool(current_user and current_user.id == clip.creator_id),
+        comments=serialized,
+    )
 
 
 @interactions_router.post("/clips/{clip_id}/comments", response=CommentOutput)
-@rate_limit("comment_create", limit=20, window_seconds=60)
-def create_clip_comment(request, clip_id: str, payload: CreateCommentInput):
-    """Protected Endpoint: Validates respectful discourse, stores comment in DB, and broadcasts via WebSocket/Realtime hub."""
+@rate_limit("comment_create", limit=25, window_seconds=60)
+def create_clip_comment(request: HttpRequest, clip_id: str, payload: CreateCommentInput):
+    """
+    Protected Endpoint: Validates respectful discourse, stores top-level comment or threaded reply
+    in the database, updates exact `Clip.comments_count`, and broadcasts `comment_created` via WebSocket.
+    """
     user = require_authenticated_user(request)
-    if contains_profanity(payload.text):
+    clean_text = payload.text.strip()
+    if not clean_text:
+        raise StructuredAPIError(
+            status_code=400,
+            code="EMPTY_COMMENT",
+            message="Please enter a reflection before sending.",
+        )
+    if contains_profanity(clean_text):
         raise StructuredAPIError(
             status_code=400,
             code="PROFANITY_DETECTED",
@@ -270,57 +468,262 @@ def create_clip_comment(request, clip_id: str, payload: CreateCommentInput):
             field_errors={"text": "Comment contains disallowed language."},
         )
 
-    clip = Clip.objects.filter(id=clip_id).first()
+    clip_uuid = _require_uuid(clip_id, "CLIP_NOT_FOUND", "Clip not found.")
+    clip = Clip.objects.filter(
+        id=clip_uuid,
+        verification_status=Clip.VerificationStatus.APPROVED,
+    ).first()
     if not clip:
         raise StructuredAPIError(
             status_code=404,
             code="CLIP_NOT_FOUND",
             message="Clip not found.",
         )
+    if not clip.allow_tadabbur:
+        raise StructuredAPIError(
+            status_code=403,
+            code="COMMENTS_DISABLED",
+            message="Tadabbur comments are turned off for this upload.",
+        )
+
+    parent_obj: Comment | None = None
+    if payload.parent_id:
+        parent_uuid = _require_uuid(
+            payload.parent_id,
+            "PARENT_COMMENT_NOT_FOUND",
+            "The comment you are replying to no longer exists.",
+        )
+        candidate_parent = Comment.objects.filter(
+            id=parent_uuid,
+            clip=clip,
+            is_hidden_by_moderation=False,
+        ).first()
+        if not candidate_parent:
+            raise StructuredAPIError(
+                status_code=404,
+                code="PARENT_COMMENT_NOT_FOUND",
+                message="The comment you are replying to no longer exists.",
+            )
+        # Keep threads clean 1-level deep
+        parent_obj = candidate_parent.parent if candidate_parent.parent_id else candidate_parent
 
     comment_obj = Comment.objects.create(
         clip=clip,
         author=user,
-        text=payload.text.strip(),
-        likes_count=1,
+        parent=parent_obj,
+        text=clean_text,
+        likes_count=0,
     )
-    Clip.objects.filter(id=clip.id).update(
-        comments_count=F("comments_count") + 1
-    )
-    clip.refresh_from_db(fields=["comments_count"])
 
-    output = CommentOutput(
-        id=str(comment_obj.id),
-        author=user.full_name or user.username,
-        author_username=user.username,
-        avatar=user.avatar_url or "",
-        time_ago="Just now",
-        text=payload.text.strip(),
-        likes=1,
-        is_liked=True,
-        is_verified=user.is_verified_creator,
+    total_count = _recompute_clip_comments_count(clip.id)
+    output = _serialize_comment(
+        comment_obj,
+        clip_creator_id=clip.creator_id,
+        liked_ids=set(),
+        current_user=user,
+        replies_list=[],
     )
+
+    # Broadcast a neutral public copy (without caller-specific `can_delete`/`can_pin` flags) to WebSocket subscribers
+    public_broadcast_comment = _serialize_comment(
+        comment_obj,
+        clip_creator_id=clip.creator_id,
+        liked_ids=set(),
+        current_user=None,
+        replies_list=[],
+    ).dict()
 
     publish_realtime_event(
         event_type="comment_created",
         clip_id=str(clip.id),
         payload={
             "clip_id": str(clip.id),
-            "comments_count": clip.comments_count,
-            "comment": output.dict(),
+            "comments_count": total_count,
+            "parent_id": str(parent_obj.id) if parent_obj else None,
+            "comment": public_broadcast_comment,
         },
     )
     return output
 
 
+@interactions_router.post("/comments/{comment_id}/like")
+@rate_limit("comment_like", limit=60, window_seconds=60)
+def toggle_comment_like(request: HttpRequest, comment_id: str):
+    """Protected Endpoint: Toggles liking a comment or reply atomically and broadcasts `comment_liked` via WebSocket."""
+    user = require_authenticated_user(request)
+    comment_uuid = _require_uuid(comment_id, "COMMENT_NOT_FOUND", "Comment not found.")
+    comment_obj = Comment.objects.filter(
+        id=comment_uuid,
+        is_hidden_by_moderation=False,
+    ).first()
+    if not comment_obj:
+        raise StructuredAPIError(
+            status_code=404,
+            code="COMMENT_NOT_FOUND",
+            message="Comment not found.",
+        )
+
+    with transaction.atomic():
+        existing = CommentLike.objects.select_for_update().filter(
+            user=user, comment=comment_obj
+        ).first()
+        if existing:
+            existing.delete()
+            is_liked = False
+        else:
+            try:
+                with transaction.atomic():
+                    CommentLike.objects.create(user=user, comment=comment_obj)
+            except IntegrityError:
+                pass
+            is_liked = True
+
+        live_likes = CommentLike.objects.filter(comment=comment_obj).count()
+        Comment.objects.filter(id=comment_obj.id).update(likes_count=live_likes)
+
+    publish_realtime_event(
+        event_type="comment_liked",
+        clip_id=str(comment_obj.clip_id),
+        payload={
+            "clip_id": str(comment_obj.clip_id),
+            "comment_id": str(comment_obj.id),
+            "parent_id": str(comment_obj.parent_id) if comment_obj.parent_id else None,
+            "likes_count": live_likes,
+        },
+    )
+    return {
+        "status": "ok",
+        "comment_id": str(comment_obj.id),
+        "is_liked": is_liked,
+        "likes_count": live_likes,
+    }
+
+
+@interactions_router.post("/comments/{comment_id}/pin")
+@rate_limit("comment_pin", limit=20, window_seconds=60)
+def toggle_comment_pin(request: HttpRequest, comment_id: str):
+    """Protected Endpoint: Allows the clip uploader (or staff) to pin/unpin a top-level comment and broadcasts `comment_pinned`."""
+    user = require_authenticated_user(request)
+    comment_uuid = _require_uuid(comment_id, "COMMENT_NOT_FOUND", "Comment not found.")
+    comment_obj = (
+        Comment.objects.select_related("clip")
+        .filter(id=comment_uuid, is_hidden_by_moderation=False)
+        .first()
+    )
+    if not comment_obj:
+        raise StructuredAPIError(
+            status_code=404,
+            code="COMMENT_NOT_FOUND",
+            message="Comment not found.",
+        )
+    if comment_obj.parent_id is not None:
+        raise StructuredAPIError(
+            status_code=400,
+            code="CANNOT_PIN_REPLY",
+            message="Only top-level comments can be pinned.",
+        )
+    if comment_obj.clip.creator_id != user.id and not user.is_staff:
+        raise StructuredAPIError(
+            status_code=403,
+            code="FORBIDDEN",
+            message="Only the uploader of this clip can pin a comment.",
+        )
+
+    next_pinned = not comment_obj.is_pinned
+    if next_pinned:
+        Comment.objects.filter(
+            clip_id=comment_obj.clip_id,
+            is_pinned=True,
+        ).exclude(id=comment_obj.id).update(is_pinned=False)
+    comment_obj.is_pinned = next_pinned
+    comment_obj.save(update_fields=["is_pinned", "updated_at"])
+
+    publish_realtime_event(
+        event_type="comment_pinned",
+        clip_id=str(comment_obj.clip_id),
+        payload={
+            "clip_id": str(comment_obj.clip_id),
+            "comment_id": str(comment_obj.id),
+            "is_pinned": next_pinned,
+        },
+    )
+    return {
+        "status": "ok",
+        "comment_id": str(comment_obj.id),
+        "is_pinned": next_pinned,
+    }
+
+
+@interactions_router.delete("/comments/{comment_id}")
+@rate_limit("comment_delete", limit=30, window_seconds=60)
+def delete_clip_comment(request: HttpRequest, comment_id: str):
+    """Protected Endpoint: Deletes a user's own comment (or any comment on their own clip) and broadcasts `comment_deleted`."""
+    user = require_authenticated_user(request)
+    comment_uuid = _require_uuid(
+        comment_id, "COMMENT_NOT_FOUND", "Comment already deleted or not found."
+    )
+    comment_obj = Comment.objects.select_related("clip").filter(id=comment_uuid).first()
+    if not comment_obj:
+        raise StructuredAPIError(
+            status_code=404,
+            code="COMMENT_NOT_FOUND",
+            message="Comment already deleted or not found.",
+        )
+    if (
+        comment_obj.author_id != user.id
+        and comment_obj.clip.creator_id != user.id
+        and not user.is_staff
+    ):
+        raise StructuredAPIError(
+            status_code=403,
+            code="FORBIDDEN",
+            message="You can only delete your own comments.",
+        )
+
+    clip_id = comment_obj.clip_id
+    parent_id_str = str(comment_obj.parent_id) if comment_obj.parent_id else None
+    deleted_id = str(comment_obj.id)
+    comment_obj.delete()
+
+    total_count = _recompute_clip_comments_count(clip_id)
+    publish_realtime_event(
+        event_type="comment_deleted",
+        clip_id=str(clip_id),
+        payload={
+            "clip_id": str(clip_id),
+            "comment_id": deleted_id,
+            "parent_id": parent_id_str,
+            "comments_count": total_count,
+        },
+    )
+    return {
+        "status": "deleted",
+        "comment_id": deleted_id,
+        "comments_count": total_count,
+    }
+
+
 @interactions_router.post("/comments/{comment_id}/report")
 @rate_limit("comment_report", limit=15, window_seconds=60)
-def report_comment(request, comment_id: str):
-    """Protected Endpoint: Flags a comment for sanctuary moderation review."""
+def report_comment(request: HttpRequest, comment_id: str):
+    """Protected Endpoint: Persists a `CommentReport` row for sanctuary moderation review."""
     user = require_authenticated_user(request)
+    comment_uuid = _require_uuid(comment_id, "COMMENT_NOT_FOUND", "Comment not found.")
+    comment_obj = Comment.objects.filter(id=comment_uuid).first()
+    if not comment_obj:
+        raise StructuredAPIError(
+            status_code=404,
+            code="COMMENT_NOT_FOUND",
+            message="Comment not found.",
+        )
+    CommentReport.objects.get_or_create(
+        comment=comment_obj,
+        reporter=user,
+        defaults={"reason": "Reported from Comments Sheet"},
+    )
     return {
         "status": "reported",
-        "comment_id": comment_id,
+        "comment_id": str(comment_obj.id),
         "reported_by": user.username,
         "message": "Report received. Our moderation team will review.",
     }
@@ -334,12 +737,16 @@ def list_saved_and_collections(
     filter_category: str = "all",
     collection_id: str = "",
     q: str = "",
+    limit: int = 30,
+    offset: int = 0,
 ):
     """
     Protected Endpoint: Returns ONLY the authenticated user's real created Collections
-    and real bookmarked Clips (`SavedClip`), with optional `collection_id` filtering.
+    and paginated bookmarked Clips (`SavedClip`), with optional `collection_id` filtering.
     """
     user = require_authenticated_user(request)
+    safe_limit = max(1, min(int(limit), 60))
+    safe_offset = max(0, int(offset))
     clean_filter = filter_category.strip().lower() or "all"
     clean_col_id = collection_id.strip()
     clean_q = q.strip()
@@ -382,7 +789,11 @@ def list_saved_and_collections(
     # Filter saved reels
     saved_clips_qs = SavedClip.objects.filter(user=user).select_related("clip", "clip__creator").order_by("-created_at")
     if clean_col_id:
-        saved_clips_qs = saved_clips_qs.filter(collection_id=clean_col_id)
+        col_uuid = parse_uuid_or_none(clean_col_id)
+        if col_uuid is None:
+            saved_clips_qs = saved_clips_qs.none()
+        else:
+            saved_clips_qs = saved_clips_qs.filter(collection_id=col_uuid)
     if clean_q:
         saved_clips_qs = saved_clips_qs.filter(
             Q(clip__title__icontains=clean_q)
@@ -413,6 +824,7 @@ def list_saved_and_collections(
                 request=request,
             )
         )
+    serialized_reels = serialized_reels[safe_offset : safe_offset + safe_limit]
 
     # Determine truthful reminder banner from user's active reminder collection if any
     first_reminder_col = all_user_collections.filter(reminder_enabled=True).first()
@@ -464,8 +876,9 @@ def get_saved_watch_queue(
     max_cap = getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 120)
 
     collection_title = ""
-    if clean_col_id:
-        col_obj = Collection.objects.filter(id=clean_col_id, owner=user).first()
+    col_uuid = parse_uuid_or_none(clean_col_id) if clean_col_id else None
+    if col_uuid:
+        col_obj = Collection.objects.filter(id=col_uuid, owner=user).first()
         if col_obj:
             collection_title = col_obj.title
 
@@ -475,7 +888,10 @@ def get_saved_watch_queue(
         .order_by("-created_at")
     )
     if clean_col_id:
-        saved_qs = saved_qs.filter(collection_id=clean_col_id)
+        if col_uuid is None:
+            saved_qs = saved_qs.none()
+        else:
+            saved_qs = saved_qs.filter(collection_id=col_uuid)
     if clean_q:
         saved_qs = saved_qs.filter(
             Q(clip__title__icontains=clean_q)
@@ -492,20 +908,25 @@ def get_saved_watch_queue(
         str(cid)
         for cid in ClipLike.objects.filter(user=user).values_list("clip_id", flat=True)
     }
+    reshared_clip_ids = {
+        str(cid)
+        for cid in ClipReshare.objects.filter(user=user).values_list("clip_id", flat=True)
+    }
     follows = list(
         CreatorFollow.objects.filter(follower=user).select_related("creator")
     )
     followed_creator_ids = {rel.creator_id for rel in follows}
-    followed_slugs = {rel.creator.username.lower() for rel in follows}
 
     seen_ids: set[str] = set()
     serialized_clips: list[FeedClipSchema] = []
     for sc in saved_qs:
         clip = sc.clip
+        if clip.verification_status != Clip.VerificationStatus.APPROVED:
+            continue
         cid = str(clip.id)
         if cid in seen_ids:
             continue
-        resolved_video = resolve_cdn_video_url(clip.video_url, request=request)
+        resolved_video = resolve_cdn_video_url(clip.resolved_video_url, request=request)
         if not resolved_video:
             continue
         seen_ids.add(cid)
@@ -520,9 +941,7 @@ def get_saved_watch_queue(
             if clip.creator
             else slugify_scholar_name(clip.scholar_name)
         )
-        uploader_avatar = (
-            (clip.creator.avatar_url or "").strip() if clip.creator else ""
-        )
+        uploader_avatar = clean_avatar_url(clip.creator.avatar_url) if clip.creator else ""
         uploader_institute = (
             (clip.creator.institution or "").strip() if clip.creator else ""
         )
@@ -546,11 +965,16 @@ def get_saved_watch_queue(
                 title=clip.title or clip.caption[:60],
                 video_src=resolved_video,
                 cdn_video_src=resolved_video,
-                poster_url=resolve_cdn_poster_url(clip.poster_url),
+                poster_url=resolve_cdn_poster_url(clip.resolved_poster_url),
                 scholar=uploader_name,
                 scholar_slug=uploader_slug,
                 speaker_citation=speaker_citation,
-                uploader_email=clip.creator.email if clip.creator else "",
+                topic_label=(clip.category_label or clip.filter_key or "Tadabbur").split("•")[0].strip(),
+                is_own_upload=bool(clip.creator_id == user.id),
+                is_verified=bool(
+                    clip.verification_status == Clip.VerificationStatus.APPROVED
+                    and ((clip.creator and clip.creator.is_verified_creator) or clip.verified_at is not None)
+                ),
                 institute=uploader_institute,
                 avatar=uploader_avatar,
                 arabic_ayah=(clip.arabic_ayah or "").strip(),
@@ -563,6 +987,7 @@ def get_saved_watch_queue(
                 reshares_count=getattr(clip, "reshares_count", 0),
                 is_liked=cid in liked_clip_ids,
                 is_saved=True,
+                is_reshared=cid in reshared_clip_ids,
                 is_following=is_creator_followed,
                 duration_seconds=min(int(clip.duration_seconds or 30), max_cap),
                 max_duration_seconds=max_cap,
@@ -643,18 +1068,24 @@ def toggle_clip_in_collection(
     clip_id: str,
 ):
     """
-    Protected Endpoint: Adds or removes a clip inside a user's specific private Collection folder.
-    Also ensures the clip is bookmarked in the user's general Saved Clips if added.
+    Protected Endpoint: Adds or removes an APPROVED clip inside a user's private Collection folder
+    atomically, keeping `Clip.saves_count` exact even when removing the user's last save of that clip.
     """
     user = require_authenticated_user(request)
-    col = Collection.objects.filter(id=collection_id, owner=user).first()
+    col_uuid = _require_uuid(collection_id, "COLLECTION_NOT_FOUND", "Collection not found.")
+    clip_uuid = _require_uuid(clip_id, "CLIP_NOT_FOUND", "Clip not found.")
+
+    col = Collection.objects.filter(id=col_uuid, owner=user).first()
     if not col:
         raise StructuredAPIError(
             status_code=404,
             code="COLLECTION_NOT_FOUND",
             message="Collection not found.",
         )
-    clip = Clip.objects.filter(id=clip_id).first()
+    clip = Clip.objects.filter(
+        id=clip_uuid,
+        verification_status=Clip.VerificationStatus.APPROVED,
+    ).first()
     if not clip:
         raise StructuredAPIError(
             status_code=404,
@@ -662,23 +1093,27 @@ def toggle_clip_in_collection(
             message="Clip not found.",
         )
 
-    existing_in_col = SavedClip.objects.filter(
-        user=user, clip=clip, collection=col
-    ).first()
-    if existing_in_col:
-        existing_in_col.delete()
-        in_collection = False
-    else:
-        # Ensure general bookmark exists as well
-        if not SavedClip.objects.filter(user=user, clip=clip).exists():
-            Clip.objects.filter(id=clip.id).update(saves_count=F("saves_count") + 1)
-        SavedClip.objects.create(user=user, clip=clip, collection=col)
-        in_collection = True
+    with transaction.atomic():
+        existing_in_col = SavedClip.objects.select_for_update().filter(
+            user=user, clip=clip, collection=col
+        ).first()
+        if existing_in_col:
+            existing_in_col.delete()
+            in_collection = False
+        else:
+            try:
+                with transaction.atomic():
+                    SavedClip.objects.create(user=user, clip=clip, collection=col)
+            except IntegrityError:
+                pass
+            in_collection = True
+        live_saves = sync_clip_saves_count(clip.id)
 
     updated_col = _serialize_collection(col, request=request)
     return {
         "status": "ok",
         "in_collection": in_collection,
+        "saves_count": live_saves,
         "collection": updated_col,
     }
 
@@ -688,7 +1123,12 @@ def toggle_clip_in_collection(
 def delete_collection(request, collection_id: str):
     """Protected Endpoint: Deletes a user's private collection folder (keeping bookmarked clips in general Saved)."""
     user = require_authenticated_user(request)
-    col = Collection.objects.filter(id=collection_id, owner=user).first()
+    col_uuid = _require_uuid(
+        collection_id,
+        "COLLECTION_NOT_FOUND",
+        "Collection not found or already removed.",
+    )
+    col = Collection.objects.filter(id=col_uuid, owner=user).first()
     if not col:
         raise StructuredAPIError(
             status_code=404,
@@ -696,46 +1136,53 @@ def delete_collection(request, collection_id: str):
             message="Collection not found or already removed.",
         )
     # Keep clips bookmarked in general Saved (`collection=None`) before deleting folder
-    for sc in SavedClip.objects.filter(user=user, collection=col):
-        if not SavedClip.objects.filter(
-            user=user, clip_id=sc.clip_id, collection__isnull=True
-        ).exists():
-            sc.collection = None
-            sc.save(update_fields=["collection"])
-        else:
-            sc.delete()
-    col.delete()
+    with transaction.atomic():
+        for sc in SavedClip.objects.filter(user=user, collection=col):
+            if not SavedClip.objects.filter(
+                user=user, clip_id=sc.clip_id, collection__isnull=True
+            ).exists():
+                sc.collection = None
+                sc.save(update_fields=["collection"])
+            else:
+                sc.delete()
+        col.delete()
     return {
         "status": "deleted",
-        "collection_id": collection_id,
+        "collection_id": str(col_uuid),
     }
 
 
 @saved_router.delete("/clips/{clip_id}")
 @rate_limit("saved_clip_remove", limit=40, window_seconds=60)
 def remove_saved_clip(request, clip_id: str):
-    """Protected Endpoint: Removes a saved clip from the user's Saved Reels & all Collections."""
+    """Protected Endpoint: Removes a saved clip from the user's Saved Reels & all Collections atomically."""
     user = require_authenticated_user(request)
-    affected_col_ids = list(
-        SavedClip.objects.filter(
-            user=user, clip_id=clip_id, collection__isnull=False
-        ).values_list("collection_id", flat=True)
+    clip_uuid = _require_uuid(
+        clip_id,
+        "SAVED_CLIP_NOT_FOUND",
+        "Saved clip was not found in your bookmarks.",
     )
-    deleted_count, _ = SavedClip.objects.filter(user=user, clip_id=clip_id).delete()
-    if deleted_count == 0:
-        raise StructuredAPIError(
-            status_code=404,
-            code="SAVED_CLIP_NOT_FOUND",
-            message="Saved clip was not found in your bookmarks.",
+    with transaction.atomic():
+        affected_col_ids = list(
+            SavedClip.objects.filter(
+                user=user, clip_id=clip_uuid, collection__isnull=False
+            ).values_list("collection_id", flat=True)
         )
-    Clip.objects.filter(id=clip_id, saves_count__gt=0).update(
-        saves_count=F("saves_count") - 1
-    )
+        deleted_count, _ = SavedClip.objects.filter(user=user, clip_id=clip_uuid).delete()
+        if deleted_count == 0:
+            raise StructuredAPIError(
+                status_code=404,
+                code="SAVED_CLIP_NOT_FOUND",
+                message="Saved clip was not found in your bookmarks.",
+            )
+        live_saves = sync_clip_saves_count(clip_uuid)
+
     for col_id in affected_col_ids:
         col_obj = Collection.objects.filter(id=col_id, owner=user).first()
         if col_obj:
             _serialize_collection(col_obj)
     return {
         "status": "removed",
-        "clip_id": clip_id,
+        "clip_id": str(clip_uuid),
+        "saves_count": live_saves,
     }

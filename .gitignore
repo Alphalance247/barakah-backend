@@ -7,4 +7,5 @@ db.sqlite3
 media/
 staticfiles/
 .env
+.dev_secret_key
 .pytest_cache/

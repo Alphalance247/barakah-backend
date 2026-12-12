@@ -18,6 +18,20 @@ class DailyWatchSession(TimeStampedUUIDModel):
         related_name="watch_sessions",
     )
     fajr_cycle_date = models.DateField(default=timezone.localdate, db_index=True)
+    session_deck_ids = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="Ordered list of clip UUIDs in today's Daily Deck (grows when limit increases or +10 is unlocked).",
+    )
+    watched_slot_indices = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="0-based deck slot indices completed today (each slot counts at most once, so scrolling back never double-counts).",
+    )
+    carried_watched_count = models.PositiveSmallIntegerField(
+        default=0,
+        help_text="Clips already watched earlier today before pull-to-refresh rotated the remaining deck.",
+    )
     watched_clip_ids = models.JSONField(default=list, blank=True)
     watched_count = models.PositiveSmallIntegerField(default=0)
     extra_quota_granted = models.PositiveSmallIntegerField(

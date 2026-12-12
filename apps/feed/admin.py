@@ -43,6 +43,51 @@ class HomeFeedReelAdmin(admin.ModelAdmin):
         "video_url",
         "creator__email",
     )
+    fieldsets = (
+        (
+            "Reel Video & Cover (Uploads directly to S3 & CloudFront)",
+            {
+                "fields": (
+                    "video_file",
+                    "poster_image",
+                    "video_url",
+                    "poster_url",
+                    "duration_seconds",
+                    "format",
+                    "aspect_ratio",
+                )
+            },
+        ),
+        (
+            "Content & Creator",
+            {
+                "fields": (
+                    "creator",
+                    "title",
+                    "caption",
+                    "scholar_name",
+                    "institute_name",
+                    "filter_key",
+                    "category_label",
+                    "topic_tags",
+                    "arabic_ayah",
+                    "quran_reference",
+                )
+            },
+        ),
+        (
+            "Publishing & Verification",
+            {
+                "fields": (
+                    "verification_status",
+                    "verified_at",
+                    "is_popular_this_week",
+                    "allow_tadabbur",
+                    "share_global_explore",
+                )
+            },
+        ),
+    )
     actions = ["publish_to_home_feed"]
 
     @admin.action(description="Approve & publish selected Reels to Home Feed")

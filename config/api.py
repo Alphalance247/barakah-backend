@@ -3,6 +3,7 @@ Root Django Ninja API v1 instance for Barakah.
 Includes unified, structured JSON error handling (`status`, `code`, `message`, `field_errors`)
 so the frontend always receives clear, actionable error payloads.
 """
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.http import HttpRequest
 from ninja import NinjaAPI
 from ninja.errors import ValidationError as NinjaValidationError, HttpError
@@ -77,6 +78,34 @@ def handle_http_error(request: HttpRequest, exc: HttpError):
             "field_errors": {},
         },
         status=exc.status_code,
+    )
+
+
+@api.exception_handler(DjangoValidationError)
+def handle_django_validation_error(request: HttpRequest, exc: DjangoValidationError):
+    """Prevents unhandled Django ValidationErrors (such as malformed UUID lookups) from crashing with 500."""
+    raw_messages = exc.messages if hasattr(exc, "messages") else [str(exc)]
+    combined = " ".join(str(m) for m in raw_messages)
+    if "not a valid uuid" in combined.lower():
+        return api.create_response(
+            request,
+            {
+                "status": "error",
+                "code": "NOT_FOUND",
+                "message": "The requested resource could not be found.",
+                "field_errors": {},
+            },
+            status=404,
+        )
+    return api.create_response(
+        request,
+        {
+            "status": "error",
+            "code": "VALIDATION_ERROR",
+            "message": raw_messages[0] if raw_messages else "Invalid request data.",
+            "field_errors": {},
+        },
+        status=400,
     )
 
 

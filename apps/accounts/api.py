@@ -4,22 +4,40 @@ Password Reset (/api/v1/auth/) and Profiles (/api/v1/profiles/).
 All errors raise StructuredAPIError so the frontend receives clear `code`, `message`, and `field_errors`.
 """
 from datetime import timedelta
-import random
+import logging
 import re
 import secrets
+import uuid
 from django.conf import settings
 from django.contrib.auth import authenticate, login as django_login, logout as django_logout
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.files.storage import default_storage
 from django.core.mail import send_mail
+from django.db import IntegrityError, transaction
 from django.db.models import F
 from django.http import HttpRequest, HttpResponse
 from django.utils import timezone
-from ninja import Router
+from ninja import File, Router, UploadedFile
 from apps.common.cdn import resolve_cdn_poster_url, resolve_cdn_video_url
-from apps.common.ratelimit import rate_limit
+from apps.common.ratelimit import enforce_rate_limit, rate_limit
+from apps.common.validators import (
+    MAX_AVATAR_FILE_BYTES,
+    MAX_AVATAR_URL_LENGTH,
+    clean_avatar_url,
+    parse_uuid_or_none,
+    validate_uploaded_media,
+)
 from apps.content.models import Topic, Clip
 from apps.feed.schemas import FeedClipSchema
-from apps.interactions.models import ClipLike, SavedClip
-from .auth import create_access_token, get_optional_user, require_authenticated_user
+from apps.interactions.models import ClipLike, ClipReshare, SavedClip
+from .auth import (
+    create_access_token,
+    get_jwt_expiry_seconds,
+    get_optional_user,
+    require_authenticated_user,
+)
+
+logger = logging.getLogger(__name__)
 from .models import (
     User,
     PasswordResetRequest,
@@ -81,8 +99,99 @@ def _generate_unique_username(email: str, full_name: str) -> str:
     return candidate
 
 
+MAX_OTP_ATTEMPTS = 5
+
+
 def _generate_6_digit_otp() -> str:
-    return f"{random.randint(100000, 999999)}"
+    """Generates a cryptographically secure 6-digit OTP using `secrets`."""
+    return f"{secrets.randbelow(900000) + 100000:06d}"
+
+
+def _verify_and_consume_otp(
+    user: User,
+    purpose: str,
+    submitted_code: str,
+) -> None:
+    """
+    Verifies a 6-digit OTP against the user's latest active code with:
+    - Atomic DB-backed per-code attempt counter (invalidates code after `MAX_OTP_ATTEMPTS` tries)
+    - Constant-time code comparison (`secrets.compare_digest`)
+    - Atomic single-use consumption to prevent concurrent race replays
+    """
+    clean_code = submitted_code.strip()
+    if len(clean_code) != 6 or not clean_code.isdigit():
+        raise StructuredAPIError(
+            status_code=400,
+            code="INVALID_CODE_FORMAT",
+            message="Please enter a valid 6-digit numeric verification code.",
+            field_errors={"code": "Code must be 6 digits."},
+        )
+
+    record = (
+        EmailVerificationCode.objects.filter(
+            user=user,
+            purpose=purpose,
+            is_used=False,
+            expires_at__gt=timezone.now(),
+        )
+        .order_by("-created_at")
+        .first()
+    )
+
+    if not record:
+        raise StructuredAPIError(
+            status_code=400,
+            code="INVALID_OR_EXPIRED_CODE",
+            message="Invalid or expired 6-digit code. Please request a fresh code.",
+            field_errors={"code": "Invalid or expired 6-digit code."},
+        )
+
+    # Atomically increment attempt counter in SQL before checking the code
+    EmailVerificationCode.objects.filter(id=record.id, is_used=False).update(
+        attempts=F("attempts") + 1
+    )
+    record.refresh_from_db(fields=["attempts", "is_used", "code"])
+
+    if record.is_used or record.attempts > MAX_OTP_ATTEMPTS:
+        EmailVerificationCode.objects.filter(id=record.id).update(is_used=True)
+        raise StructuredAPIError(
+            status_code=400,
+            code="CODE_LOCKED",
+            message="Too many incorrect attempts. This code has been invalidated — please request a new 6-digit code.",
+            field_errors={"code": "Code invalidated after too many attempts."},
+        )
+
+    if not secrets.compare_digest(record.code, clean_code):
+        if record.attempts >= MAX_OTP_ATTEMPTS:
+            EmailVerificationCode.objects.filter(id=record.id).update(is_used=True)
+            raise StructuredAPIError(
+                status_code=400,
+                code="CODE_LOCKED",
+                message="Too many incorrect attempts. This code has been invalidated — please request a new 6-digit code.",
+                field_errors={"code": "Code invalidated after too many attempts."},
+            )
+        remaining_attempts = MAX_OTP_ATTEMPTS - record.attempts
+        raise StructuredAPIError(
+            status_code=400,
+            code="INVALID_OR_EXPIRED_CODE",
+            message=(
+                f"Invalid 6-digit code. {remaining_attempts} "
+                f"attempt{'s' if remaining_attempts != 1 else ''} remaining."
+            ),
+            field_errors={"code": "Invalid 6-digit code."},
+        )
+
+    updated = EmailVerificationCode.objects.filter(
+        id=record.id,
+        is_used=False,
+    ).update(is_used=True, updated_at=timezone.now())
+    if updated != 1:
+        raise StructuredAPIError(
+            status_code=400,
+            code="INVALID_OR_EXPIRED_CODE",
+            message="This 6-digit code has already been used. Please request a new code.",
+            field_errors={"code": "Code already used."},
+        )
 
 
 def _issue_verification_code(
@@ -119,17 +228,27 @@ def _issue_verification_code(
         f"May Allah bless your time with knowledge and peace.\n"
         f"— Barakah Sanctuary"
     )
-    send_mail(
-        subject=subject,
-        message=body,
-        from_email=settings.DEFAULT_FROM_EMAIL,
-        recipient_list=[user.email],
-        fail_silently=True,
-    )
+    try:
+        send_mail(
+            subject=subject,
+            message=body,
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            recipient_list=[user.email],
+            fail_silently=False,
+        )
+    except Exception as exc:
+        logger.exception("Failed to send verification email to %s", user.email)
+        if not settings.DEBUG:
+            raise StructuredAPIError(
+                status_code=503,
+                code="EMAIL_DELIVERY_FAILED",
+                message="We couldn't send your verification email right now. Please try again shortly.",
+            ) from exc
     return code
 
 
-DEFAULT_AVATAR_URL = "https://lh3.googleusercontent.com/aida-public/AB6AXuCPYoKOKjG5dXlYYIr9sS6TQKSgFzdvaVx6MFKwKvD7g86Eo_ruS3W6OkcmEQYDqRWXJHMq3k9SjuB2YacENIJD6ugSRn0vNexCipfHHexs6JbyCYoSU0s3qcbZvxkEL9edtG9qy3KDbQf3yJAwOL9FhqcQl8ppQIXKJVNFmMbhw8Ckv7JjT2v_FGiCHsYD5bPfZql03b6AvOvl1bkV0trJgljdBohVT4cq3WH7kCs"
+def _clean_avatar_url(url: str | None) -> str:
+    return clean_avatar_url(url)
 
 
 def _build_auth_payload(user: User) -> AuthUserPayload:
@@ -139,7 +258,7 @@ def _build_auth_payload(user: User) -> AuthUserPayload:
         full_name=user.full_name,
         email=user.email,
         country_code=user.country_code,
-        avatar_url=user.avatar_url or DEFAULT_AVATAR_URL,
+        avatar_url=_clean_avatar_url(user.avatar_url),
         bio=user.bio or "",
         badge_title=user.badge_title or "Verified Creator • Tadabbur",
         specialty=user.specialty or "Tadabbur",
@@ -148,30 +267,24 @@ def _build_auth_payload(user: User) -> AuthUserPayload:
         onboarding_completed=user.onboarding_completed,
         selected_topic_slugs=list(user.selected_topic_slugs or []),
         daily_watch_limit=user.daily_watch_limit,
+        notifications_enabled=bool(getattr(user, "notifications_enabled", False)),
     )
 
 
 def _set_auth_cookie(response: HttpResponse, token: str) -> None:
-    max_age = 14 * 24 * 3600
-    # 1. HttpOnly security cookie (cannot be read by JS, sent automatically by browser)
+    max_age = get_jwt_expiry_seconds()
+    # Strictly HttpOnly + Secure (in production) auth cookie — JS can never read the JWT
     response.set_cookie(
         key="barakah_http_token",
         value=token,
         max_age=max_age,
         httponly=True,
+        secure=not settings.DEBUG,
         samesite="Lax",
         path="/",
     )
-    # 2. Client-readable token cookie (different name so HttpOnly never blocks document.cookie in ProtectedRoute)
-    response.set_cookie(
-        key="barakah_client_token",
-        value=token,
-        max_age=max_age,
-        httponly=False,
-        samesite="Lax",
-        path="/",
-    )
-    # Clear legacy cookie name that caused the HttpOnly collision
+    # Remove any legacy JS-readable token cookies
+    response.delete_cookie("barakah_client_token", path="/")
     response.delete_cookie("barakah_access_token", path="/")
 
 
@@ -221,12 +334,12 @@ def signup(request, response: HttpResponse, payload: SignUpInput):
         full_name=clean_name,
         country_code=payload.country.strip() or "US",
         is_email_verified=False,
-        avatar_url=(
-            "https://lh3.googleusercontent.com/aida-public/AB6AXuCPYoKOKjG5dXlYYIr9sS6TQKSgFzdvaVx6MFKwKvD7g86Eo_ruS3W6OkcmEQYDqRWXJHMq3k9SjuB2YacENIJD6ugSRn0vNexCipfHHexs6JbyCYoSU0s3qcbZvxkEL9edtG9qy3KDbQf3yJAwOL9FhqcQl8ppQIXKJVNFmMbhw8Ckv7JjT2v_FGiCHsYD5bPfZql03b6AvOvl1bkV0trJgljdBohVT4cq3WH7kCs"
-        ),
+        avatar_url="",
         bio="Seeking beneficial Islamic reminders and daily tranquility.",
     )
-    otp_code = _issue_verification_code(
+    # The 6-digit code is emailed and stored in the DB only. It is never returned
+    # over the API — retrieve it from Django Admin > Email Verification Codes.
+    _issue_verification_code(
         user,
         purpose=EmailVerificationCode.Purpose.SIGNUP_VERIFY,
     )
@@ -238,8 +351,7 @@ def signup(request, response: HttpResponse, payload: SignUpInput):
     return AuthSuccessOutput(
         status="created",
         next_step=f"/verify-email?email={normalized_email}",
-        access_token=token,
-        verification_code_preview=otp_code if settings.DEBUG else None,
+        access_token="",
         user=_build_auth_payload(user),
     )
 
@@ -262,37 +374,19 @@ def verify_email_code(request, payload: VerifyEmailCodeInput):
             field_errors={"email": "No account found for this email."},
         )
 
-    clean_code = payload.code.strip()
-    if len(clean_code) != 6 or not clean_code.isdigit():
-        raise StructuredAPIError(
-            status_code=400,
-            code="INVALID_CODE_FORMAT",
-            message="Please enter a valid 6-digit numeric verification code.",
-            field_errors={"code": "Code must be 6 digits."},
-        )
-
-    record = (
-        EmailVerificationCode.objects.filter(
-            user=user,
-            code=clean_code,
-            purpose=EmailVerificationCode.Purpose.SIGNUP_VERIFY,
-            is_used=False,
-            expires_at__gt=timezone.now(),
-        )
-        .order_by("-created_at")
-        .first()
+    enforce_rate_limit(
+        request,
+        scope="auth_verify_email_account",
+        limit=10,
+        window_seconds=300,
+        key_override=f"email:{user.email.lower()}",
     )
 
-    if not record:
-        raise StructuredAPIError(
-            status_code=400,
-            code="INVALID_OR_EXPIRED_CODE",
-            message="Invalid or expired 6-digit verification code. Please check the code or request a new one.",
-            field_errors={"code": "Invalid or expired 6-digit code."},
-        )
-
-    record.is_used = True
-    record.save(update_fields=["is_used", "updated_at"])
+    _verify_and_consume_otp(
+        user=user,
+        purpose=EmailVerificationCode.Purpose.SIGNUP_VERIFY,
+        submitted_code=payload.code,
+    )
 
     user.is_email_verified = True
     user.save(update_fields=["is_email_verified"])
@@ -309,25 +403,22 @@ def verify_email_code(request, payload: VerifyEmailCodeInput):
 @auth_router.post("/resend-verification")
 @rate_limit("auth_resend_verification", limit=6, window_seconds=60)
 def resend_verification_code(request, payload: ResendVerificationInput):
-    """Issues a fresh 6-digit verification code for email verification or password reset."""
+    """
+    Issues a fresh 6-digit verification code for email verification or password reset.
+    Returns a neutral response whether or not the email exists to prevent account enumeration.
+    """
     user = get_optional_user(request)
-    if not user and payload.email:
-        user = User.objects.filter(email=payload.email.lower().strip()).first()
+    target_email = (payload.email or "").lower().strip()
+    if not user and target_email:
+        user = User.objects.filter(email=target_email, is_active=True).first()
 
-    if not user:
-        raise StructuredAPIError(
-            status_code=404,
-            code="USER_NOT_FOUND",
-            message="No account found for that email address.",
-            field_errors={"email": "No account found for this email."},
-        )
+    if user:
+        _issue_verification_code(user, purpose=payload.purpose)
 
-    otp_code = _issue_verification_code(user, purpose=payload.purpose)
     return {
         "status": "resent",
-        "email": user.email,
-        "message": f"A fresh 6-digit code was sent to {user.email}.",
-        "verification_code_preview": otp_code if settings.DEBUG else None,
+        "email": user.email if user else target_email,
+        "message": "If an account exists for that email address, a fresh 6-digit code has been sent.",
     }
 
 
@@ -336,74 +427,63 @@ def resend_verification_code(request, payload: ResendVerificationInput):
 def login(request, response: HttpResponse, payload: LoginInput):
     """
     Authenticates an existing user with email + password against the Django database.
-    Returns distinct error codes if the email is unregistered vs. if the password is incorrect.
+    Returns a uniform 401 INVALID_CREDENTIALS error to prevent email enumeration.
     """
     normalized_email = payload.email.lower().strip()
     existing_user = User.objects.filter(email__iexact=normalized_email).first()
-    if not existing_user:
-        # Handle Gmail dot-insensitivity (e.g. almashood017@gmail.com <-> al.mashood017@gmail.com)
-        if normalized_email.endswith("@gmail.com"):
-            local_nodots = normalized_email.split("@")[0].replace(".", "")
-            for candidate in User.objects.filter(email__iendswith="@gmail.com"):
-                if candidate.email.split("@")[0].replace(".", "").lower() == local_nodots:
-                    existing_user = candidate
-                    break
-    if not existing_user:
-        # Also allow logging in via username
-        existing_user = User.objects.filter(
-            username__iexact=normalized_email.split("@")[0]
-        ).first()
-    if not existing_user:
-        raise StructuredAPIError(
-            status_code=404,
-            code="ACCOUNT_NOT_FOUND",
-            message="No Barakah account was found with this email address. Please sign up first.",
-            field_errors={
-                "email": "No account found with this email address."
-            },
-        )
+    if not existing_user and normalized_email.endswith("@gmail.com"):
+        local_nodots = normalized_email.split("@")[0].replace(".", "")
+        for candidate in User.objects.filter(email__iendswith="@gmail.com"):
+            if candidate.email.split("@")[0].replace(".", "").lower() == local_nodots:
+                existing_user = candidate
+                break
 
-    user = authenticate(request, username=existing_user.email, password=payload.password)
+    user = (
+        authenticate(request, username=existing_user.email, password=payload.password)
+        if existing_user
+        else None
+    )
     if user is None:
         raise StructuredAPIError(
             status_code=401,
-            code="INVALID_PASSWORD",
-            message="Incorrect password for this account. Please try again or reset your password.",
-            field_errors={
-                "password": "Incorrect password. Please try again."
-            },
+            code="INVALID_CREDENTIALS",
+            message="Invalid email or password. Please check your credentials and try again.",
         )
 
     django_login(request, user)
     token = create_access_token(user)
     _set_auth_cookie(response, token)
 
-    # When a user explicitly logs in, ensure they are never trapped in an endless verify/onboarding loop
-    if not user.is_email_verified or not user.onboarding_completed:
-        user.is_email_verified = True
-        if not user.selected_topic_slugs:
-            user.selected_topic_slugs = ["quran", "prayer", "seerah", "character"]
-        user.onboarding_completed = True
-        user.save(
-            update_fields=[
-                "is_email_verified",
-                "selected_topic_slugs",
-                "onboarding_completed",
-            ]
-        )
+    # Never bypass email verification on login: unverified accounts must verify their 6-digit code first
+    if not user.is_email_verified:
+        has_active_code = EmailVerificationCode.objects.filter(
+            user=user,
+            purpose=EmailVerificationCode.Purpose.SIGNUP_VERIFY,
+            is_used=False,
+            expires_at__gt=timezone.now(),
+        ).exists()
+        if not has_active_code:
+            _issue_verification_code(
+                user,
+                purpose=EmailVerificationCode.Purpose.SIGNUP_VERIFY,
+            )
+        next_step = f"/verify-email?email={user.email}"
+    elif not user.onboarding_completed:
+        next_step = "/onboarding"
+    else:
+        next_step = "/feed"
 
     return AuthSuccessOutput(
         status="authenticated",
-        next_step="/feed",
-        access_token=token,
-        verification_code_preview=None,
+        next_step=next_step,
+        access_token="",
         user=_build_auth_payload(user),
     )
 
 
 @auth_router.get("/session")
 def get_active_session(request):
-    """Verifies the current user's session from cookies or Bearer token."""
+    """Verifies the current user's session from HttpOnly cookie, Bearer token, or Django session."""
     user = get_optional_user(request)
     if not user:
         return {
@@ -418,7 +498,10 @@ def get_active_session(request):
 
 @auth_router.post("/logout")
 def logout(request, response: HttpResponse):
-    """Logs out the user and clears all auth cookies."""
+    """Revokes all previously issued JWTs via `token_version`, logs out, and clears auth cookies."""
+    user = get_optional_user(request)
+    if user:
+        User.objects.filter(id=user.id).update(token_version=F("token_version") + 1)
     django_logout(request)
     response.delete_cookie("barakah_http_token", path="/")
     response.delete_cookie("barakah_client_token", path="/")
@@ -430,37 +513,27 @@ def logout(request, response: HttpResponse):
 @rate_limit("auth_forgot_password", limit=6, window_seconds=60)
 def request_password_reset(request, payload: ForgotPasswordInput):
     """
-    Generates a 6-digit password reset code (`EmailVerificationCode` with purpose `PASSWORD_RESET`)
-    and a `PasswordResetRequest` audit entry in the Django database.
+    Generates a 6-digit password reset code if the account exists.
+    Always returns a neutral 200 response to prevent email enumeration.
     """
     normalized_email = payload.email.lower().strip()
     user = User.objects.filter(email=normalized_email, is_active=True).first()
-    if not user:
-        raise StructuredAPIError(
-            status_code=404,
-            code="ACCOUNT_NOT_FOUND",
-            message="We couldn't find an account registered with that email address.",
-            field_errors={
-                "email": "No account registered with this email address."
-            },
+    if user:
+        otp_code = _issue_verification_code(
+            user,
+            purpose=EmailVerificationCode.Purpose.PASSWORD_RESET,
         )
-
-    otp_code = _issue_verification_code(
-        user,
-        purpose=EmailVerificationCode.Purpose.PASSWORD_RESET,
-    )
-    PasswordResetRequest.objects.create(
-        user=user,
-        reset_token=f"{otp_code}-{secrets.token_hex(8)}",
-        expires_at=timezone.now() + timedelta(minutes=30),
-    )
+        PasswordResetRequest.objects.create(
+            user=user,
+            reset_token=f"{otp_code}-{secrets.token_hex(8)}",
+            expires_at=timezone.now() + timedelta(minutes=30),
+        )
 
     return {
         "status": "sent",
         "email": normalized_email,
         "next_step": f"/reset-password?email={normalized_email}",
-        "message": f"A 6-digit password reset code has been sent to {normalized_email}.",
-        "verification_code_preview": otp_code if settings.DEBUG else None,
+        "message": "If an account exists for that email address, a 6-digit password reset code has been sent.",
     }
 
 
@@ -468,45 +541,37 @@ def request_password_reset(request, payload: ForgotPasswordInput):
 @rate_limit("auth_reset_password", limit=10, window_seconds=60)
 def confirm_password_reset(request, payload: ResetPasswordConfirmInput):
     """
-    Verifies the 6-digit reset code for the user's email and sets their new Argon2id password.
+    Verifies the 6-digit reset code for the user's email, sets their new Argon2id password,
+    and increments `token_version` so all previously issued JWTs are immediately revoked.
     """
     normalized_email = payload.email.lower().strip()
+    enforce_rate_limit(
+        request,
+        scope="auth_reset_password_account",
+        limit=8,
+        window_seconds=300,
+        key_override=f"email:{normalized_email}",
+    )
+
     user = User.objects.filter(email=normalized_email, is_active=True).first()
     if not user:
         raise StructuredAPIError(
-            status_code=404,
-            code="ACCOUNT_NOT_FOUND",
-            message="No account found for that email address.",
-            field_errors={"email": "No account found for this email."},
-        )
-
-    clean_code = payload.code.strip()
-    otp_record = (
-        EmailVerificationCode.objects.filter(
-            user=user,
-            code=clean_code,
-            purpose=EmailVerificationCode.Purpose.PASSWORD_RESET,
-            is_used=False,
-            expires_at__gt=timezone.now(),
-        )
-        .order_by("-created_at")
-        .first()
-    )
-
-    if not otp_record:
-        raise StructuredAPIError(
             status_code=400,
             code="INVALID_OR_EXPIRED_CODE",
-            message="This 6-digit reset code is invalid or has expired. Please request a new code.",
-            field_errors={"code": "Invalid or expired 6-digit reset code."},
+            message="Invalid or expired 6-digit code. Please request a fresh code.",
+            field_errors={"code": "Invalid or expired 6-digit code."},
         )
 
-    otp_record.is_used = True
-    otp_record.save(update_fields=["is_used", "updated_at"])
+    _verify_and_consume_otp(
+        user=user,
+        purpose=EmailVerificationCode.Purpose.PASSWORD_RESET,
+        submitted_code=payload.code,
+    )
 
     user.set_password(payload.new_password)
     user.is_email_verified = True
-    user.save(update_fields=["password", "is_email_verified"])
+    user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
+    user.save(update_fields=["password", "is_email_verified", "token_version"])
 
     return {
         "status": "password_updated",
@@ -517,20 +582,51 @@ def confirm_password_reset(request, payload: ResetPasswordConfirmInput):
 
 @auth_router.get("/topics")
 def list_onboarding_topics(request):
-    """Returns the 12 curated Islamic learning topics from the database for /onboarding."""
-    topics = Topic.objects.all().order_by("created_at")
-    return {
-        "topics": [
+    """Returns curated Islamic learning topics with live approved clip counts from the database."""
+    topics = list(Topic.objects.all().order_by("created_at"))
+    approved_clips = list(
+        Clip.objects.filter(verification_status=Clip.VerificationStatus.APPROVED).values(
+            "filter_key", "topic_tags"
+        )
+    )
+
+    def _count_clips_for_topic(slug: str) -> int:
+        target = slug.lower()
+        aliases = {target}
+        if target == "character":
+            aliases.add("akhlaq")
+        elif target == "akhlaq":
+            aliases.add("character")
+        total = 0
+        for row in approved_clips:
+            fk = (row.get("filter_key") or "").strip().lower()
+            tags = [
+                str(tag).strip().lstrip("#").lower()
+                for tag in (row.get("topic_tags") or [])
+            ]
+            if fk in aliases or any(a in tag for a in aliases for tag in tags):
+                total += 1
+        return total
+
+    results = []
+    for t in topics:
+        live_count = _count_clips_for_topic(t.slug)
+        clips_label = (
+            f"{live_count} clip{'s' if live_count != 1 else ''}"
+            if live_count > 0
+            else "Explore topic"
+        )
+        results.append(
             {
                 "id": t.slug,
                 "title": t.name,
-                "clipsLabel": f"{t.clips_count}+ clips",
+                "clipsLabel": clips_label,
+                "clipCount": live_count,
                 "icon": t.icon_name,
                 "filledIcon": t.slug == "quran",
             }
-            for t in topics
-        ]
-    }
+        )
+    return {"topics": results}
 
 
 @auth_router.put("/onboarding-topics")
@@ -598,8 +694,8 @@ def _serialize_user_profile(user: User) -> UserProfileOutput:
             id=str(c.id),
             tab="lectures",
             title=c.title or c.caption[:60],
-            image_url=c.poster_url or "",
-            video_url=resolve_cdn_video_url(c.video_url),
+            image_url=c.resolved_poster_url,
+            video_url=resolve_cdn_video_url(c.resolved_video_url),
             alt=f"{c.title} preview",
             top_badge_label="Verified",
             top_badge_variant="verified",
@@ -631,8 +727,8 @@ def _serialize_user_profile(user: User) -> UserProfileOutput:
                 id=cid,
                 tab="saved",
                 title=c.title or c.caption[:60],
-                image_url=c.poster_url or "",
-                video_url=resolve_cdn_video_url(c.video_url),
+                image_url=c.resolved_poster_url,
+                video_url=resolve_cdn_video_url(c.resolved_video_url),
                 alt=f"{c.title} saved preview",
                 top_badge_label="Verified",
                 top_badge_variant="verified",
@@ -660,8 +756,8 @@ def _serialize_user_profile(user: User) -> UserProfileOutput:
             id=str(pc.id),
             tab="submissions",
             title=pc.title or pc.caption[:60],
-            image_url=pc.poster_url or "",
-            video_url=resolve_cdn_video_url(pc.video_url),
+            image_url=pc.resolved_poster_url,
+            video_url=resolve_cdn_video_url(pc.resolved_video_url),
             alt=pc.title,
             top_badge_label=pc.verification_status.title(),
             top_badge_variant="admonition",
@@ -687,13 +783,14 @@ def _serialize_user_profile(user: User) -> UserProfileOutput:
         full_name=user.full_name,
         email=user.email,
         country_code=user.country_code,
-        avatar_url=user.avatar_url or DEFAULT_AVATAR_URL,
+        avatar_url=_clean_avatar_url(user.avatar_url),
         bio=user.bio
         or "Sharing intentional Tadabbur reflections, Qur'an insights, and Fajr reminders for daily peace.",
         specialty=user.specialty or "Tadabbur",
         institution=user.institution or "Barakah Sanctuary",
         is_email_verified=user.is_email_verified,
         is_verified_creator=user.is_verified_creator,
+        notifications_enabled=bool(getattr(user, "notifications_enabled", False)),
         badge_title=user.badge_title or "Verified Creator • Tadabbur",
         daily_watch_limit=user.daily_watch_limit,
         extra_quota_granted=int(watch_session.extra_quota_granted),
@@ -780,10 +877,28 @@ def update_my_profile(request, payload: UpdateProfileInput):
         updated_fields.append("bio")
 
     if payload.avatar_url is not None:
-        clean_avatar = payload.avatar_url.strip()
-        if clean_avatar:
-            user.avatar_url = clean_avatar
-            updated_fields.append("avatar_url")
+        raw_avatar = payload.avatar_url.strip()
+        if raw_avatar:
+            lowered_avatar = raw_avatar.lower()
+            if lowered_avatar.startswith("data:"):
+                raise StructuredAPIError(
+                    status_code=400,
+                    code="INVALID_AVATAR_URL",
+                    message="Please upload your profile photo directly instead of sending base64 image data.",
+                    field_errors={"avatar_url": "Inline base64 images are not accepted."},
+                )
+            if (
+                not (lowered_avatar.startswith("https://") or lowered_avatar.startswith("http://"))
+                or len(raw_avatar) > MAX_AVATAR_URL_LENGTH
+            ):
+                raise StructuredAPIError(
+                    status_code=400,
+                    code="INVALID_AVATAR_URL",
+                    message="Avatar URL must be a valid HTTP(S) image link.",
+                    field_errors={"avatar_url": "Invalid avatar URL."},
+                )
+        user.avatar_url = _clean_avatar_url(raw_avatar)
+        updated_fields.append("avatar_url")
 
     if payload.specialty is not None:
         user.specialty = payload.specialty.strip()[:80]
@@ -803,9 +918,50 @@ def update_my_profile(request, payload: UpdateProfileInput):
             user.country_code = clean_cc
             updated_fields.append("country_code")
 
+    if payload.notifications_enabled is not None:
+        user.notifications_enabled = bool(payload.notifications_enabled)
+        updated_fields.append("notifications_enabled")
+
     if updated_fields:
         user.save(update_fields=updated_fields)
 
+    return _serialize_user_profile(user)
+
+
+@profiles_router.post("/me/avatar", response=UserProfileOutput)
+@rate_limit("profile_avatar_upload", limit=15, window_seconds=60)
+def upload_my_avatar(request: HttpRequest, file: UploadedFile = File(...)):
+    """
+    Protected Multipart Endpoint: Validates real image contents (Pillow decode, <= 5 MB),
+    stores the avatar through Django `default_storage` (S3 + CloudFront when enabled),
+    and updates `user.avatar_url` with `default_storage.url(...)`.
+    """
+    user = require_authenticated_user(request)
+    try:
+        _kind, canonical_ext = validate_uploaded_media(
+            file,
+            allowed_kinds=("image",),
+            max_bytes=MAX_AVATAR_FILE_BYTES,
+        )
+    except DjangoValidationError as exc:
+        msg = exc.messages[0] if getattr(exc, "messages", None) else str(exc)
+        raise StructuredAPIError(
+            status_code=400,
+            code="INVALID_AVATAR_UPLOAD",
+            message=msg,
+            field_errors={"file": msg},
+        ) from exc
+
+    rel_path = f"avatars/{user.id}/{uuid.uuid4().hex}{canonical_ext}"
+    saved_key = default_storage.save(rel_path, file)
+    storage_url = default_storage.url(saved_key)
+    resolved_url = (
+        request.build_absolute_uri(storage_url)
+        if storage_url.startswith("/")
+        else storage_url
+    )
+    user.avatar_url = resolved_url
+    user.save(update_fields=["avatar_url"])
     return _serialize_user_profile(user)
 
 
@@ -895,8 +1051,8 @@ def get_public_creator_profile(request: HttpRequest, username: str):
                 views=_format_compact_views(clip.views_count),
                 views_count=clip.views_count,
                 likes_count=clip.likes_count,
-                image_url=resolve_cdn_poster_url(clip.poster_url),
-                video_url=resolve_cdn_video_url(clip.video_url, request=request),
+                image_url=resolve_cdn_poster_url(clip.resolved_poster_url),
+                video_url=resolve_cdn_video_url(clip.resolved_video_url, request=request),
                 created_at_iso=clip.created_at.isoformat(),
             )
         )
@@ -918,7 +1074,7 @@ def get_public_creator_profile(request: HttpRequest, username: str):
         is_self=is_self,
         specialty=(creator.specialty or "").strip(),
         institution=(creator.institution or "").strip(),
-        avatar=(creator.avatar_url or "").strip(),
+        avatar=_clean_avatar_url(creator.avatar_url),
         bio=(creator.bio or "").strip(),
         uploads_count=len(approved_clips),
         followers=_format_compact_views(live_followers),
@@ -968,6 +1124,7 @@ def get_creator_watch_queue(
     current_user = get_optional_user(request)
     liked_clip_ids: set[str] = set()
     saved_clip_ids: set[str] = set()
+    reshared_clip_ids: set[str] = set()
     is_following_creator = False
     if current_user:
         liked_clip_ids = {
@@ -979,6 +1136,12 @@ def get_creator_watch_queue(
         saved_clip_ids = {
             str(cid)
             for cid in SavedClip.objects.filter(user=current_user).values_list(
+                "clip_id", flat=True
+            )
+        }
+        reshared_clip_ids = {
+            str(cid)
+            for cid in ClipReshare.objects.filter(user=current_user).values_list(
                 "clip_id", flat=True
             )
         }
@@ -1014,10 +1177,11 @@ def get_creator_watch_queue(
             == clean_topic.lower()
         ]
 
-    if clean_focus and not any(str(c.id) == clean_focus for c in candidate_clips):
+    focus_uuid = parse_uuid_or_none(clean_focus) if clean_focus else None
+    if focus_uuid and not any(str(c.id) == str(focus_uuid) for c in candidate_clips):
         focused_clip = (
             Clip.objects.filter(
-                id=clean_focus,
+                id=focus_uuid,
                 creator=creator,
                 verification_status=Clip.VerificationStatus.APPROVED,
             )
@@ -1035,7 +1199,7 @@ def get_creator_watch_queue(
         cid = str(clip.id)
         if cid in seen_ids:
             continue
-        resolved_video = resolve_cdn_video_url(clip.video_url, request=request)
+        resolved_video = resolve_cdn_video_url(clip.resolved_video_url, request=request)
         if not resolved_video:
             continue
         seen_ids.add(cid)
@@ -1051,13 +1215,18 @@ def get_creator_watch_queue(
                 title=clip.title or clip.caption[:60],
                 video_src=resolved_video,
                 cdn_video_src=resolved_video,
-                poster_url=resolve_cdn_poster_url(clip.poster_url),
+                poster_url=resolve_cdn_poster_url(clip.resolved_poster_url),
                 scholar=creator_display,
                 scholar_slug=creator.username,
                 speaker_citation=_extract_speaker_citation(clip, creator_display),
-                uploader_email=creator.email,
+                topic_label=(clip.category_label or clip.filter_key or "Tadabbur").split("•")[0].strip(),
+                is_own_upload=bool(current_user and current_user.id == creator.id),
+                is_verified=bool(
+                    clip.verification_status == Clip.VerificationStatus.APPROVED
+                    and (creator.is_verified_creator or clip.verified_at is not None)
+                ),
                 institute=(creator.institution or "").strip(),
-                avatar=(creator.avatar_url or "").strip(),
+                avatar=_clean_avatar_url(creator.avatar_url),
                 arabic_ayah=(clip.arabic_ayah or "").strip(),
                 ayah_ref=(clip.quran_reference or "").strip(),
                 caption=clip.caption,
@@ -1068,6 +1237,7 @@ def get_creator_watch_queue(
                 reshares_count=getattr(clip, "reshares_count", 0),
                 is_liked=cid in liked_clip_ids,
                 is_saved=cid in saved_clip_ids,
+                is_reshared=cid in reshared_clip_ids,
                 is_following=is_following_creator,
                 duration_seconds=min(int(clip.duration_seconds or 30), max_cap),
                 max_duration_seconds=max_cap,
@@ -1120,40 +1290,55 @@ def toggle_creator_follow(
             message="You cannot follow your own profile.",
         )
 
-    existing = CreatorFollow.objects.filter(follower=user, creator=creator).first()
+    with transaction.atomic():
+        existing = (
+            CreatorFollow.objects.select_for_update()
+            .filter(follower=user, creator=creator)
+            .first()
+        )
 
-    if action == "toggle_alerts":
-        if existing:
-            existing.notifications_enabled = not existing.notifications_enabled
-            existing.save(update_fields=["notifications_enabled", "updated_at"])
-            is_following = True
-            alerts_on = existing.notifications_enabled
+        if action == "toggle_alerts":
+            if existing:
+                existing.notifications_enabled = not existing.notifications_enabled
+                existing.save(update_fields=["notifications_enabled", "updated_at"])
+                is_following = True
+                alerts_on = existing.notifications_enabled
+            else:
+                try:
+                    with transaction.atomic():
+                        CreatorFollow.objects.create(
+                            follower=user,
+                            creator=creator,
+                            notifications_enabled=True,
+                        )
+                except IntegrityError:
+                    CreatorFollow.objects.filter(
+                        follower=user, creator=creator
+                    ).update(notifications_enabled=True)
+                is_following = True
+                alerts_on = True
         else:
-            CreatorFollow.objects.create(
-                follower=user,
-                creator=creator,
-                notifications_enabled=True,
-            )
-            is_following = True
-            alerts_on = True
-    else:
-        if existing:
-            existing.delete()
-            is_following = False
-            alerts_on = False
-        else:
-            CreatorFollow.objects.create(
-                follower=user,
-                creator=creator,
-                notifications_enabled=False,
-            )
-            is_following = True
-            alerts_on = False
+            if existing:
+                existing.delete()
+                is_following = False
+                alerts_on = False
+            else:
+                try:
+                    with transaction.atomic():
+                        CreatorFollow.objects.create(
+                            follower=user,
+                            creator=creator,
+                            notifications_enabled=False,
+                        )
+                except IntegrityError:
+                    pass
+                is_following = True
+                alerts_on = False
 
-    live_creator_followers = CreatorFollow.objects.filter(creator=creator).count()
-    live_user_following = CreatorFollow.objects.filter(follower=user).count()
-    User.objects.filter(id=creator.id).update(followers_count=live_creator_followers)
-    User.objects.filter(id=user.id).update(following_count=live_user_following)
+        live_creator_followers = CreatorFollow.objects.filter(creator=creator).count()
+        live_user_following = CreatorFollow.objects.filter(follower=user).count()
+        User.objects.filter(id=creator.id).update(followers_count=live_creator_followers)
+        User.objects.filter(id=user.id).update(following_count=live_user_following)
 
     return {
         "status": "ok",

@@ -3,26 +3,36 @@ Database-backed API endpoints for 2-Step Content Upload (/api/v1/content/)
 and Topic Library Discovery, Filtering & Sorting (/api/v1/library/).
 """
 import re
+import uuid
 from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.files.storage import default_storage
+from django.db import IntegrityError, transaction
 from django.db.models import F, Q, QuerySet
 from django.http import HttpRequest
-from ninja import Router
+from django.utils import timezone
+from ninja import File, Router, UploadedFile
 from apps.accounts.api import StructuredAPIError
 from apps.accounts.auth import get_optional_user, require_authenticated_user
 from apps.accounts.models import CreatorFollow
 from apps.common.cdn import resolve_cdn_poster_url, resolve_cdn_video_url
 from apps.common.ratelimit import rate_limit
-from apps.feed.api import SCHOLAR_AVATAR_MAP, slugify_scholar_name
+from apps.common.validators import (
+    MAX_UPLOAD_FILE_BYTES,
+    clean_avatar_url,
+    parse_uuid_or_none,
+    validate_uploaded_media,
+)
+from apps.feed.api import slugify_scholar_name
 from apps.feed.schemas import FeedClipSchema
-from apps.interactions.models import ClipLike, SavedClip
-from .models import Clip
+from apps.interactions.models import ClipLike, ClipReshare, Collection, SavedClip
+from .models import Clip, ClipMediaAsset
 from .schemas import (
     SubmitClipInput,
     SubmitClipOutput,
     LibraryResponseSchema,
     LibraryPopularClipSchema,
     LibraryExploreClipSchema,
-    AdhkarAudioDrawerSchema,
     PopularThisWeekClipSchema,
     PopularThisWeekResponseSchema,
     LibraryWatchResponseSchema,
@@ -48,20 +58,7 @@ def _format_compact_views(views: int) -> str:
 
 
 def _slugify_speaker(name: str) -> str:
-    normalized = name.lower()
-    if "omar farooq" in normalized:
-        return "dr-omar-farooq"
-    if "omar sulaiman" in normalized or "omar suleiman" in normalized:
-        return "sh-omar-sulaiman"
-    if "bilal" in normalized:
-        return "ustadh-bilal-ismail"
-    if "haifaa" in normalized:
-        return "dr-haifaa-younis"
-    if "menk" in normalized:
-        return "mufti-menk"
-    if "nouman" in normalized:
-        return "ustadh-nouman-ali-khan"
-    return re.sub(r"[^a-z0-9]+", "-", normalized).strip("-") or "dr-omar-farooq"
+    return slugify_scholar_name(name)
 
 
 def _apply_library_filters_and_sort(
@@ -110,6 +107,49 @@ def _apply_library_filters_and_sort(
     return qs
 
 
+@content_router.post("/upload-media")
+@rate_limit("content_upload_media", limit=15, window_seconds=60)
+def upload_clip_media(request: HttpRequest, file: UploadedFile = File(...)):
+    """
+    Protected Multipart Endpoint: Validates real binary contents (Pillow image decode / MP4-MOV-WebM
+    magic bytes) and the 50 MB size limit, stores via Django `default_storage` (S3 + CloudFront
+    when configured, or local MEDIA_ROOT in dev), and returns `default_storage.url(...)`.
+    """
+    require_authenticated_user(request)
+    try:
+        media_kind, canonical_ext = validate_uploaded_media(
+            file,
+            allowed_kinds=("image", "video"),
+            max_bytes=MAX_UPLOAD_FILE_BYTES,
+        )
+    except DjangoValidationError as exc:
+        msg = exc.messages[0] if getattr(exc, "messages", None) else str(exc)
+        raise StructuredAPIError(
+            status_code=400,
+            code="INVALID_MEDIA_UPLOAD",
+            message=msg,
+            field_errors={"file": msg},
+        ) from exc
+
+    now = timezone.now()
+    rel_path = f"uploads/clips/{now.year}/{now.month:02d}/{uuid.uuid4().hex}{canonical_ext}"
+    saved_key = default_storage.save(rel_path, file)
+    storage_url = default_storage.url(saved_key)
+    resolved_url = (
+        request.build_absolute_uri(storage_url)
+        if storage_url.startswith("/")
+        else storage_url
+    )
+
+    return {
+        "status": "uploaded",
+        "url": resolved_url,
+        "storage_key": saved_key,
+        "media_type": media_kind,
+        "size_bytes": int(getattr(file, "size", 0) or 0),
+    }
+
+
 @content_router.post("/submit", response=SubmitClipOutput)
 @rate_limit("content_submit", limit=15, window_seconds=60)
 def submit_clip_for_verification(request, payload: SubmitClipInput):
@@ -125,6 +165,7 @@ def submit_clip_for_verification(request, payload: SubmitClipInput):
             filter_key = candidate
             break
 
+    clean_scholar = payload.scholar_name.strip() or (user.full_name or user.username)
     clip = Clip.objects.create(
         creator=user,
         format=Clip.FormatChoices.LECTURE_URL
@@ -144,7 +185,7 @@ def submit_clip_for_verification(request, payload: SubmitClipInput):
         filter_key=filter_key,
         category_label=payload.topics[0] if payload.topics else "Tadabbur",
         topic_tags=payload.topics,
-        scholar_name=payload.scholar_name,
+        scholar_name=clean_scholar,
         quran_reference=payload.quran_reference,
         audio_track=payload.audio_track,
         location_name=payload.location_name,
@@ -153,6 +194,27 @@ def submit_clip_for_verification(request, payload: SubmitClipInput):
         ai_audio_transcription=payload.ai_audio_transcription,
         verification_status=Clip.VerificationStatus.PENDING,
     )
+
+    clean_storage_key = payload.storage_key.strip()
+    if clean_storage_key and default_storage.exists(clean_storage_key):
+        asset_type = (
+            ClipMediaAsset.MediaType.IMAGE
+            if clip.format == Clip.FormatChoices.POST and not clip.video_url
+            else ClipMediaAsset.MediaType.VIDEO
+        )
+        asset = ClipMediaAsset.objects.create(
+            clip=clip,
+            file=clean_storage_key,
+            media_type=asset_type,
+            duration_formatted=_format_duration_mmss(clip.duration_seconds),
+        )
+        # Attach directly to Clip.video_file / poster_image so Django Admin & APIs use `clip.video_file.url`
+        if asset_type == ClipMediaAsset.MediaType.VIDEO:
+            clip.video_file = clean_storage_key
+            clip.save()
+        else:
+            clip.poster_image = clean_storage_key
+            clip.save()
 
     return SubmitClipOutput(
         submission_id=str(clip.id),
@@ -170,11 +232,15 @@ def list_library_content(
     q: str = "",
     topic: str = "all",
     sort_by: str = "recent",
+    limit: int = 30,
+    offset: int = 0,
 ):
     """
-    Returns curated 'Popular this week' clips, 3-column 'Explore Clips' short reels grid,
-    and Morning Adhkar audio from the database with real-time search, topic filtering, and sort orders.
+    Returns curated 'Popular this week' clips and paginated 'Explore Clips' short reels grid
+    from the database with real-time search, topic filtering, and sort orders.
     """
+    safe_limit = max(1, min(int(limit), 60))
+    safe_offset = max(0, int(offset))
     user = get_optional_user(request)
     saved_clip_ids: set[str] = set()
     if user:
@@ -189,21 +255,25 @@ def list_library_content(
         verification_status=Clip.VerificationStatus.APPROVED
     ).select_related("creator")
 
-    # 1. Popular This Week query
-    popular_qs = _apply_library_filters_and_sort(
+    # 1. Popular This Week query (bounded)
+    popular_base = _apply_library_filters_and_sort(
         base_approved.filter(is_popular_this_week=True),
         q=q,
         filter_key=topic,
         sort_by=sort_by if sort_by != "recent" else "popular",
     )
+    total_popular_count = popular_base.count()
+    popular_qs = popular_base[:20]
 
-    # 2. Explore Short Clips query
-    explore_qs = _apply_library_filters_and_sort(
+    # 2. Explore Short Clips query (paginated)
+    explore_base = _apply_library_filters_and_sort(
         base_approved,
         q=q,
         filter_key=topic,
         sort_by=sort_by,
     )
+    total_explore_count = explore_base.count()
+    explore_qs = explore_base[safe_offset : safe_offset + safe_limit]
 
     popular_items = [
         LibraryPopularClipSchema(
@@ -230,8 +300,8 @@ def list_library_content(
             views=_format_compact_views(c.views_count),
             views_count=c.views_count,
             saves_count=c.saves_count,
-            image_url=resolve_cdn_poster_url(c.poster_url),
-            video_url=resolve_cdn_video_url(c.video_url, request=request),
+            image_url=resolve_cdn_poster_url(c.resolved_poster_url),
+            video_url=resolve_cdn_video_url(c.resolved_video_url, request=request),
             is_saved=str(c.id) in saved_clip_ids,
             created_at_iso=c.created_at.isoformat(),
         )
@@ -264,8 +334,8 @@ def list_library_content(
             views_count=c.views_count,
             saves_count=c.saves_count,
             alt=f"{c.title} uploaded by {c.creator.full_name if c.creator else c.scholar_name}",
-            image_url=resolve_cdn_poster_url(c.poster_url),
-            video_url=resolve_cdn_video_url(c.video_url, request=request),
+            image_url=resolve_cdn_poster_url(c.resolved_poster_url),
+            video_url=resolve_cdn_video_url(c.resolved_video_url, request=request),
             is_saved=str(c.id) in saved_clip_ids,
             created_at_iso=c.created_at.isoformat(),
         )
@@ -276,17 +346,11 @@ def list_library_content(
         query=q,
         active_filter=topic,
         sort_by=sort_by,
-        total_popular_count=len(popular_items),
-        total_explore_count=len(explore_items),
+        total_popular_count=total_popular_count,
+        total_explore_count=total_explore_count,
         curated_and_verified=True,
         popular_clips=popular_items,
         explore_clips=explore_items,
-        adhkar_audio_drawer=AdhkarAudioDrawerSchema(
-            title="Morning Remembrance (Adhkar)",
-            reciter="Mishary Alafasy",
-            duration="8 mins",
-            audio_url=resolve_cdn_video_url("/media/videos/feed1.mp4", request=request),
-        ),
     )
 
 
@@ -294,12 +358,22 @@ def list_library_content(
 @rate_limit("library_bookmark", limit=40, window_seconds=60)
 def toggle_library_clip_bookmark(request, clip_id: str):
     """
-    Protected Endpoint: Toggles saving/bookmarking a clip in the Library for the authenticated user.
-    Guests receive a 401 AUTH_REQUIRED structured error so the frontend redirects to Log In.
+    Protected Endpoint: Toggles saving/bookmarking an APPROVED clip atomically.
+    Safe against concurrent double taps and keeps `saves_count` and collection counts exact.
     """
     user = require_authenticated_user(request)
+    clip_uuid = parse_uuid_or_none(clip_id)
+    if clip_uuid is None:
+        raise StructuredAPIError(
+            status_code=404,
+            code="CLIP_NOT_FOUND",
+            message="Could not find the requested clip.",
+        )
 
-    clip = Clip.objects.filter(id=clip_id).first()
+    clip = Clip.objects.filter(
+        id=clip_uuid,
+        verification_status=Clip.VerificationStatus.APPROVED,
+    ).first()
     if not clip:
         raise StructuredAPIError(
             status_code=404,
@@ -307,24 +381,47 @@ def toggle_library_clip_bookmark(request, clip_id: str):
             message="Could not find the requested clip.",
         )
 
-    existing = SavedClip.objects.filter(user=user, clip=clip).first()
-    if existing:
-        existing.delete()
-        Clip.objects.filter(id=clip.id, saves_count__gt=0).update(
-            saves_count=F("saves_count") - 1
-        )
-        is_saved = False
-    else:
-        SavedClip.objects.create(user=user, clip=clip)
-        Clip.objects.filter(id=clip.id).update(saves_count=F("saves_count") + 1)
-        is_saved = True
+    with transaction.atomic():
+        existing_qs = SavedClip.objects.select_for_update().filter(user=user, clip=clip)
+        if existing_qs.exists():
+            affected_col_ids = list(
+                existing_qs.filter(collection__isnull=False).values_list(
+                    "collection_id", flat=True
+                )
+            )
+            existing_qs.delete()
+            for col_id in set(affected_col_ids):
+                real_col_count = (
+                    SavedClip.objects.filter(user=user, collection_id=col_id)
+                    .values("clip_id")
+                    .distinct()
+                    .count()
+                )
+                Collection.objects.filter(id=col_id, owner=user).update(
+                    clips_count=real_col_count
+                )
+            is_saved = False
+        else:
+            try:
+                with transaction.atomic():
+                    SavedClip.objects.create(user=user, clip=clip, collection=None)
+            except IntegrityError:
+                pass
+            is_saved = True
 
-    clip.refresh_from_db(fields=["saves_count"])
+        live_saves = (
+            SavedClip.objects.filter(clip_id=clip.id)
+            .values("user_id")
+            .distinct()
+            .count()
+        )
+        Clip.objects.filter(id=clip.id).update(saves_count=live_saves)
+
     return {
         "status": "ok",
         "clip_id": str(clip.id),
         "is_saved": is_saved,
-        "saves_count": clip.saves_count,
+        "saves_count": live_saves,
     }
 
 
@@ -431,8 +528,8 @@ def list_popular_this_week(
                 views=f"{_format_compact_views(clip.views_count)} views",
                 views_count=clip.views_count,
                 saves_count=clip.saves_count,
-                image_url=resolve_cdn_poster_url(clip.poster_url),
-                video_url=resolve_cdn_video_url(clip.video_url, request=request),
+                image_url=resolve_cdn_poster_url(clip.resolved_poster_url),
+                video_url=resolve_cdn_video_url(clip.resolved_video_url, request=request),
                 is_saved=str(clip.id) in saved_clip_ids,
                 created_at_iso=clip.created_at.isoformat(),
             )
@@ -495,8 +592,8 @@ def get_library_watch_queue(
 
     liked_clip_ids: set[str] = set()
     saved_clip_ids: set[str] = set()
+    reshared_clip_ids: set[str] = set()
     followed_creator_ids: set = set()
-    followed_slugs: set[str] = set()
 
     if user:
         liked_clip_ids = {
@@ -507,11 +604,14 @@ def get_library_watch_queue(
             str(cid)
             for cid in SavedClip.objects.filter(user=user).values_list("clip_id", flat=True)
         }
+        reshared_clip_ids = {
+            str(cid)
+            for cid in ClipReshare.objects.filter(user=user).values_list("clip_id", flat=True)
+        }
         follows = list(
             CreatorFollow.objects.filter(follower=user).select_related("creator")
         )
         followed_creator_ids = {rel.creator_id for rel in follows}
-        followed_slugs = {rel.creator.username.lower() for rel in follows}
 
     base_approved = (
         Clip.objects.filter(verification_status=Clip.VerificationStatus.APPROVED)
@@ -570,8 +670,9 @@ def get_library_watch_queue(
         )
 
     # Ensure `focus_clip_id` is always included even if filters changed
-    if clean_focus and not any(str(c.id) == clean_focus for c in candidate_clips):
-        focused_clip = base_approved.filter(id=clean_focus).first()
+    focus_uuid = parse_uuid_or_none(clean_focus) if clean_focus else None
+    if focus_uuid and not any(str(c.id) == str(focus_uuid) for c in candidate_clips):
+        focused_clip = base_approved.filter(id=focus_uuid).first()
         if focused_clip:
             candidate_clips = [focused_clip] + candidate_clips
 
@@ -581,7 +682,7 @@ def get_library_watch_queue(
         cid = str(clip.id)
         if cid in seen_ids:
             continue
-        resolved_video = resolve_cdn_video_url(clip.video_url, request=request)
+        resolved_video = resolve_cdn_video_url(clip.resolved_video_url, request=request)
         if not resolved_video:
             continue
         seen_ids.add(cid)
@@ -596,9 +697,7 @@ def get_library_watch_queue(
             if clip.creator
             else slugify_scholar_name(clip.scholar_name)
         )
-        uploader_avatar = (
-            (clip.creator.avatar_url or "").strip() if clip.creator else ""
-        )
+        uploader_avatar = clean_avatar_url(clip.creator.avatar_url) if clip.creator else ""
         uploader_institute = (
             (clip.creator.institution or "").strip() if clip.creator else ""
         )
@@ -622,11 +721,16 @@ def get_library_watch_queue(
                 title=clip.title or clip.caption[:60],
                 video_src=resolved_video,
                 cdn_video_src=resolved_video,
-                poster_url=resolve_cdn_poster_url(clip.poster_url),
+                poster_url=resolve_cdn_poster_url(clip.resolved_poster_url),
                 scholar=uploader_name,
                 scholar_slug=uploader_slug,
                 speaker_citation=speaker_citation,
-                uploader_email=clip.creator.email if clip.creator else "",
+                topic_label=(clip.category_label or clip.filter_key or "Tadabbur").split("•")[0].strip(),
+                is_own_upload=bool(user and clip.creator_id == user.id),
+                is_verified=bool(
+                    clip.verification_status == Clip.VerificationStatus.APPROVED
+                    and ((clip.creator and clip.creator.is_verified_creator) or clip.verified_at is not None)
+                ),
                 institute=uploader_institute,
                 avatar=uploader_avatar,
                 arabic_ayah=(clip.arabic_ayah or "").strip(),
@@ -639,6 +743,7 @@ def get_library_watch_queue(
                 reshares_count=getattr(clip, "reshares_count", 0),
                 is_liked=cid in liked_clip_ids,
                 is_saved=cid in saved_clip_ids,
+                is_reshared=cid in reshared_clip_ids,
                 is_following=is_creator_followed,
                 duration_seconds=min(int(clip.duration_seconds or 30), max_cap),
                 max_duration_seconds=max_cap,

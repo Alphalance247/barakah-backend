@@ -51,6 +51,70 @@ class ClipAdmin(admin.ModelAdmin):
         "quran_reference",
     )
     inlines = [ClipMediaAssetInline]
+    fieldsets = (
+        (
+            "Media (Uploads directly to S3 & CloudFront)",
+            {
+                "fields": (
+                    "video_file",
+                    "poster_image",
+                    "video_url",
+                    "poster_url",
+                    "lecture_source_url",
+                    "duration_seconds",
+                    "format",
+                    "aspect_ratio",
+                )
+            },
+        ),
+        (
+            "Clip Details & Attribution",
+            {
+                "fields": (
+                    "creator",
+                    "title",
+                    "caption",
+                    "scholar_name",
+                    "institute_name",
+                    "filter_key",
+                    "category_label",
+                    "topic_tags",
+                    "topics",
+                    "arabic_ayah",
+                    "quran_reference",
+                    "audio_track",
+                    "location_name",
+                )
+            },
+        ),
+        (
+            "Sacred Verification & Distribution",
+            {
+                "fields": (
+                    "verification_status",
+                    "verified_at",
+                    "rejection_reason",
+                    "is_popular_this_week",
+                    "allow_tadabbur",
+                    "share_global_explore",
+                    "ai_audio_transcription",
+                )
+            },
+        ),
+        (
+            "Engagement Counters",
+            {
+                "classes": ("collapse",),
+                "fields": (
+                    "views_count",
+                    "likes_count",
+                    "comments_count",
+                    "saves_count",
+                    "reshares_count",
+                ),
+            },
+        ),
+    )
     actions = ["approve_selected_clips"]
 
     @admin.action(description="Approve selected clips (Mark as Verified)")

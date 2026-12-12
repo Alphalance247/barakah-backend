@@ -26,7 +26,7 @@ class User(AbstractUser):
     email = models.EmailField(unique=True, db_index=True)
     full_name = models.CharField(max_length=150)
     country_code = models.CharField(max_length=10, default="US")
-    avatar_url = models.TextField(blank=True, default="")
+    avatar_url = models.CharField(max_length=1000, blank=True, default="")
     bio = models.TextField(max_length=320, blank=True, default="")
 
     # Optional demographic fields (editable later in profile)
@@ -61,6 +61,11 @@ class User(AbstractUser):
     )
     onboarding_completed = models.BooleanField(default=False)
     selected_topic_slugs = models.JSONField(default=list, blank=True)
+    notifications_enabled = models.BooleanField(default=False)
+    token_version = models.PositiveIntegerField(
+        default=1,
+        help_text="Incremented on logout and password reset to immediately revoke all previously issued JWTs.",
+    )
 
     # Cached counters for fast profile rendering
     followers_count = models.PositiveIntegerField(default=0)
@@ -97,6 +102,7 @@ class EmailVerificationCode(TimeStampedUUIDModel):
         default=Purpose.SIGNUP_VERIFY,
     )
     is_used = models.BooleanField(default=False)
+    attempts = models.PositiveSmallIntegerField(default=0)
     expires_at = models.DateTimeField()
 
     class Meta:
@@ -104,7 +110,7 @@ class EmailVerificationCode(TimeStampedUUIDModel):
 
     def __str__(self) -> str:
         status = "Used" if self.is_used else "Active"
-        return f"[{self.purpose}] {self.user.email} — Code: {self.code} ({status})"
+        return f"[{self.purpose}] {self.user.email} ({status})"
 
 
 class PasswordResetRequest(TimeStampedUUIDModel):
@@ -117,6 +123,7 @@ class PasswordResetRequest(TimeStampedUUIDModel):
     )
     reset_token = models.CharField(max_length=64, unique=True, db_index=True)
     is_used = models.BooleanField(default=False)
+    attempts = models.PositiveSmallIntegerField(default=0)
     expires_at = models.DateTimeField()
 
     class Meta:

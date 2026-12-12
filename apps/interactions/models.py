@@ -26,6 +26,24 @@ class ClipLike(TimeStampedUUIDModel):
         unique_together = ("user", "clip")
 
 
+class ClipReshare(TimeStampedUUIDModel):
+    """Records a user resharing a clip so reshare and un-reshare stay server-accurate."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="clip_reshares",
+    )
+    clip = models.ForeignKey(
+        Clip,
+        on_delete=models.CASCADE,
+        related_name="reshares",
+    )
+
+    class Meta:
+        unique_together = ("user", "clip")
+
+
 class Comment(TimeStampedUUIDModel):
     """
     Respectful Tadabbur comment on a clip (max 280 chars).
@@ -62,6 +80,24 @@ class Comment(TimeStampedUUIDModel):
 
     def __str__(self) -> str:
         return f"@{self.author.username}: {self.text[:40]}"
+
+
+class CommentLike(TimeStampedUUIDModel):
+    """Records a user liking an individual Tadabbur comment or reply."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="comment_likes",
+    )
+    comment = models.ForeignKey(
+        Comment,
+        on_delete=models.CASCADE,
+        related_name="liked_by",
+    )
+
+    class Meta:
+        unique_together = ("user", "comment")
 
 
 class CommentReport(TimeStampedUUIDModel):

@@ -10,7 +10,7 @@ admin.site.site_title = "Barakah Admin"
 admin.site.index_title = "Scholar Verification Queue & Content Management"
 
 urlpatterns = [
-    path("admin/", admin.site.urls),
+    path(settings.DJANGO_ADMIN_PATH, admin.site.urls),
     path("api/v1/", api.urls),
 ]
 

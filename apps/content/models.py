@@ -1,11 +1,11 @@
 """
 Models for Topic, Clip (Reels, Posts, Lectures), and ClipMediaAsset.
-Enforces the 90-second clip duration rule and Automated Sacred Verification workflow.
+Enforces the 120-second (2-minute) clip duration rule and Automated Sacred Verification workflow.
 """
 from django.conf import settings
 from django.db import models
 from apps.common.models import TimeStampedUUIDModel
-from apps.common.validators import validate_clip_duration
+from apps.common.validators import validate_clip_duration, validate_upload_file_size
 
 
 class Topic(TimeStampedUUIDModel):
@@ -27,12 +27,12 @@ class Topic(TimeStampedUUIDModel):
 
 class Clip(TimeStampedUUIDModel):
     """
-    A short vertical Reel (<= 90s), Photo Post, or Lecture URL submitted to Barakah.
+    A short vertical Reel (<= 120s), Photo Post, or Lecture URL submitted to Barakah.
     Must pass Sacred Verification (APPROVED) before appearing on public Explore/Library feeds.
     """
 
     class FormatChoices(models.TextChoices):
-        REEL = "REEL", "Vertical Reel (<= 90s)"
+        REEL = "REEL", "Vertical Reel (<= 120s)"
         POST = "POST", "Photo / Carousel Post"
         LECTURE_URL = "LECTURE_URL", "Verified Lecture URL"
 
@@ -57,14 +57,28 @@ class Clip(TimeStampedUUIDModel):
     title = models.CharField(max_length=200, blank=True, default="")
     caption = models.TextField(max_length=1000)
 
-    # Media & Duration (90s max enforced on Reels)
+    # Media & Duration (120s max enforced on Reels) — FileFields upload straight to S3 / CloudFront
+    video_file = models.FileField(
+        upload_to="videos/%Y/%m/",
+        validators=[validate_upload_file_size],
+        blank=True,
+        null=True,
+        help_text="Upload a video directly to S3 (served via CloudFront). Automatically syncs video_url.",
+    )
+    poster_image = models.ImageField(
+        upload_to="posters/%Y/%m/",
+        validators=[validate_upload_file_size],
+        blank=True,
+        null=True,
+        help_text="Optional cover/thumbnail image uploaded directly to S3 (served via CloudFront).",
+    )
     video_url = models.URLField(max_length=500, blank=True, default="")
     poster_url = models.URLField(max_length=500, blank=True, default="")
     lecture_source_url = models.URLField(max_length=500, blank=True, default="")
     duration_seconds = models.PositiveSmallIntegerField(
         default=60,
         validators=[validate_clip_duration],
-        help_text="Strictly capped at 90 seconds (1m 30s) for vertical feed Reels.",
+        help_text="Strictly capped at 120 seconds (02:00) for vertical feed Reels.",
     )
 
     # Islamic Context & References (Step 2 of Upload Flow & Library Discovery)
@@ -130,6 +144,53 @@ class Clip(TimeStampedUUIDModel):
         verbose_name = "Library Clip & Submission"
         verbose_name_plural = "Library Catalog (Popular & Short Clips)"
 
+    @property
+    def resolved_video_url(self) -> str:
+        """Prefers the S3/CloudFront `video_file.url` directly over any legacy `video_url` string."""
+        if self.video_file:
+            try:
+                return self.video_file.url
+            except Exception:
+                pass
+        return (self.video_url or "").strip()
+
+    @property
+    def resolved_poster_url(self) -> str:
+        """Prefers the S3/CloudFront `poster_image.url` and drops expired mockup URLs."""
+        if self.poster_image:
+            try:
+                return self.poster_image.url
+            except Exception:
+                pass
+        raw = (self.poster_url or "").strip()
+        if "lh3.googleusercontent.com/aida-public" in raw:
+            return ""
+        return raw
+
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        sync_fields: list[str] = []
+        if self.video_file:
+            try:
+                f_url = self.video_file.url
+                if f_url and self.video_url != f_url:
+                    self.video_url = f_url
+                    sync_fields.append("video_url")
+            except Exception:
+                pass
+        if self.poster_image:
+            try:
+                p_url = self.poster_image.url
+                if p_url and self.poster_url != p_url:
+                    self.poster_url = p_url
+                    sync_fields.append("poster_url")
+            except Exception:
+                pass
+        if sync_fields:
+            Clip.objects.filter(pk=self.pk).update(
+                **{field: getattr(self, field) for field in sync_fields}
+            )
+
     def __str__(self) -> str:
         return f"[{self.verification_status}] {self.title or self.caption[:40]} — {self.scholar_name}"
 
@@ -146,7 +207,12 @@ class ClipMediaAsset(TimeStampedUUIDModel):
         on_delete=models.CASCADE,
         related_name="media_assets",
     )
-    file = models.FileField(upload_to="uploads/clips/%Y/%m/", blank=True, null=True)
+    file = models.FileField(
+        upload_to="uploads/clips/%Y/%m/",
+        validators=[validate_upload_file_size],
+        blank=True,
+        null=True,
+    )
     external_url = models.URLField(max_length=500, blank=True, default="")
     media_type = models.CharField(
         max_length=12,

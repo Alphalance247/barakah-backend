@@ -3,9 +3,20 @@ Local development settings for Barakah backend.
 Uses SQLite by default (or PostgreSQL when USE_POSTGRES=True).
 """
 import os
+import secrets
 from .base import *  # noqa: F403, F401
 
 DEBUG = True
+
+# In local dev only, if DJANGO_SECRET_KEY isn't set in .env, persist a machine-local random key
+# (gitignored) so no hardcoded secret ever exists in source control.
+if not SECRET_KEY:  # noqa: F405
+    _dev_key_file = BASE_DIR / ".dev_secret_key"  # noqa: F405
+    if _dev_key_file.is_file():
+        SECRET_KEY = _dev_key_file.read_text(encoding="utf-8").strip()
+    else:
+        SECRET_KEY = secrets.token_urlsafe(48)
+        _dev_key_file.write_text(SECRET_KEY, encoding="utf-8")
 
 USE_POSTGRES = os.getenv("USE_POSTGRES", "False").lower() in ("true", "1", "yes")
 

@@ -9,18 +9,48 @@ class CreateCommentInput(Schema):
     parent_id: str | None = None
 
 
-class CommentOutput(Schema):
+class CommentReplyOutput(Schema):
     id: str
+    parent_id: str
     author: str
     author_username: str = ""
     avatar: str
     time_ago: str
+    created_at_iso: str = ""
+    text: str
+    likes: int
+    is_liked: bool = False
+    is_verified: bool = False
+    is_creator_author: bool = False
+    can_delete: bool = False
+
+
+class CommentOutput(Schema):
+    id: str
+    parent_id: str | None = None
+    author: str
+    author_username: str = ""
+    avatar: str
+    time_ago: str
+    created_at_iso: str = ""
     text: str
     likes: int
     is_liked: bool = False
     is_pinned: bool = False
     is_verified: bool = False
+    is_creator_author: bool = False
+    can_delete: bool = False
+    can_pin: bool = False
     reply_count: int = 0
+    replies: list[CommentReplyOutput] = []
+
+
+class ClipCommentsResponseSchema(Schema):
+    clip_id: str
+    allow_tadabbur: bool = True
+    total_comments_count: int = 0
+    is_clip_owner: bool = False
+    comments: list[CommentOutput] = []
 
 
 class CreateCollectionInput(Schema):
@@ -60,7 +90,7 @@ class SavedReelItemSchema(Schema):
     image_url: str
     video_url: str
     alt: str
-    duration_seconds: int = 90
+    duration_seconds: int = 120
 
 
 class NextReflectionReminderSchema(Schema):
