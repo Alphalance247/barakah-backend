@@ -34,5 +34,5 @@ USER appuser
 
 EXPOSE 8000
 
-# Single Uvicorn worker keeps RAM low on Railway Hobby and enables in-memory WebSocket fan-out without Redis
-CMD ["sh", "-c", "uvicorn config.asgi:application --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --proxy-headers --forwarded-allow-ips='*'"]
+# Apply any pending migrations + DB cache table on boot, then start Uvicorn ASGI
+CMD ["sh", "-c", "python manage.py migrate --noinput && python manage.py createcachetable && exec uvicorn config.asgi:application --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --proxy-headers --forwarded-allow-ips='*'"]
