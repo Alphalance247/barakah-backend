@@ -1,0 +1,30 @@
+# Python & virtualenvs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+
+# Local secrets & databases (never bake into image)
+.env
+.env.*
+!.env.example
+.dev_secret_key
+db.sqlite3
+db.sqlite3-journal
+db.sqlite3-shm
+db.sqlite3-wal
+
+# Local media, quarantine & generated staticfiles
+media/
+private_quarantine/
+staticfiles/
+
+# Git & misc
+.git/
+.gitignore
+*.log
+.DS_Store
+Thumbs.db

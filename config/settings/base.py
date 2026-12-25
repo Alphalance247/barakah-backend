@@ -155,6 +155,10 @@ BARAKAH_ALLOWED_DAILY_LIMITS = (20, 30, 50)
 _raw_admin_path = os.getenv("DJANGO_ADMIN_PATH", "admin/").strip().strip("/")
 DJANGO_ADMIN_PATH = f"{_raw_admin_path}/" if _raw_admin_path else "admin/"
 
+# Auth / Session Cookie SameSite policy ("Lax" for same-site/custom domain; "None" for cross-site staging e.g. Vercel -> Railway)
+_raw_samesite = os.getenv("AUTH_COOKIE_SAMESITE", "Lax").strip().capitalize()
+AUTH_COOKIE_SAMESITE = _raw_samesite if _raw_samesite in ("Lax", "Strict", "None") else "Lax"
+
 # CDN Media Delivery Configuration (Cloudflare R2 / S3 / CloudFront / BunnyCDN ready)
 BARAKAH_CDN_BASE_URL = os.getenv("BARAKAH_CDN_BASE_URL", "").rstrip("/")
 BARAKAH_MEDIA_CACHE_MAX_AGE = 604800  # 7 days edge cache

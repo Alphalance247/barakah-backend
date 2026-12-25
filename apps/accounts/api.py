@@ -281,8 +281,29 @@ def _build_auth_payload(user: User) -> AuthUserPayload:
     )
 
 
+def _get_auth_cookie_samesite() -> str:
+    """
+    Returns the SameSite policy for `barakah_http_token`.
+    Uses `Lax` locally (since `SameSite=None` requires HTTPS `Secure=True`),
+    and respects `settings.AUTH_COOKIE_SAMESITE` (`Lax` for custom same-site domains,
+    `None` for cross-site deployments like `*.vercel.app` -> `*.up.railway.app`).
+    """
+    if settings.DEBUG:
+        return "Lax"
+    value = str(getattr(settings, "AUTH_COOKIE_SAMESITE", "Lax")).strip().capitalize()
+    return value if value in ("Lax", "Strict", "None") else "Lax"
+
+
+def _clear_auth_cookies(response: HttpResponse) -> None:
+    samesite = _get_auth_cookie_samesite()
+    response.delete_cookie("barakah_http_token", path="/", samesite=samesite)
+    response.delete_cookie("barakah_client_token", path="/")
+    response.delete_cookie("barakah_access_token", path="/")
+
+
 def _set_auth_cookie(response: HttpResponse, token: str) -> None:
     max_age = get_jwt_expiry_seconds()
+    samesite = _get_auth_cookie_samesite()
     # Strictly HttpOnly + Secure (in production) auth cookie — JS can never read the JWT
     response.set_cookie(
         key="barakah_http_token",
@@ -290,7 +311,7 @@ def _set_auth_cookie(response: HttpResponse, token: str) -> None:
         max_age=max_age,
         httponly=True,
         secure=not settings.DEBUG,
-        samesite="Lax",
+        samesite=samesite,
         path="/",
     )
     # Remove any legacy JS-readable token cookies
@@ -513,9 +534,7 @@ def logout(request, response: HttpResponse):
     if user:
         User.objects.filter(id=user.id).update(token_version=F("token_version") + 1)
     django_logout(request)
-    response.delete_cookie("barakah_http_token", path="/")
-    response.delete_cookie("barakah_client_token", path="/")
-    response.delete_cookie("barakah_access_token", path="/")
+    _clear_auth_cookies(response)
     return {"status": "logged_out"}
 
 
@@ -1207,9 +1226,7 @@ def delete_my_account(
             transaction.on_commit(lambda: _cleanup_storage_keys(list(keys_to_delete)))
 
     django_logout(request)
-    response.delete_cookie("barakah_http_token", path="/")
-    response.delete_cookie("barakah_client_token", path="/")
-    response.delete_cookie("barakah_access_token", path="/")
+    _clear_auth_cookies(response)
 
     logger.info(
         "Account permanently deleted (user_id=%s, reason=%s, media_cleaned=%d)",
