@@ -167,3 +167,140 @@ class AuthSecurityTests(TestCase):
         self.assertTrue(r.json()["notifications_enabled"])
         self.user.refresh_from_db()
         self.assertTrue(self.user.notifications_enabled)
+
+    def test_delete_account_requires_valid_password_and_delete_confirmation(self):
+        token = create_access_token(self.user)
+
+        # Wrong confirmation phrase
+        r_bad_confirm = self.client.post(
+            "/api/v1/profiles/me/delete",
+            data=json.dumps({"password": self.password, "confirm_text": "remove"}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(r_bad_confirm.status_code, 400)
+        self.assertEqual(r_bad_confirm.json()["code"], "INVALID_CONFIRMATION")
+        self.assertTrue(User.objects.filter(id=self.user.id).exists())
+
+        # Wrong password
+        r_bad_pw = self.client.post(
+            "/api/v1/profiles/me/delete",
+            data=json.dumps({"password": "WrongPassword123!", "confirm_text": "DELETE"}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(r_bad_pw.status_code, 401)
+        self.assertEqual(r_bad_pw.json()["code"], "INVALID_PASSWORD")
+        self.assertTrue(User.objects.filter(id=self.user.id).exists())
+
+    def test_delete_account_permanently_removes_data_recomputes_counts_and_cleans_private_media(self):
+        from unittest.mock import patch
+        from apps.accounts.models import CreatorFollow
+        from apps.content.models import Clip
+        from apps.interactions.models import ClipLike, Comment, SavedClip
+
+        other_creator = User.objects.create_user(
+            username="other.creator",
+            email="other.creator@example.com",
+            password="OtherPassword123!",
+            full_name="Other Creator",
+            is_email_verified=True,
+            followers_count=1,
+        )
+        other_clip = Clip.objects.create(
+            creator=other_creator,
+            title="Shared Reflection",
+            caption="Caption",
+            scholar_name="Other Creator",
+            video_url="https://d3qryaehitae4n.cloudfront.net/media/videos/shared.mp4",
+            verification_status=Clip.VerificationStatus.APPROVED,
+            likes_count=1,
+            saves_count=1,
+            comments_count=1,
+        )
+        Clip.objects.filter(id=other_clip.id).update(video_file="videos/shared.mp4")
+
+        # Give self.user a private avatar, a private uploaded clip, AND a clip pointing to the shared video
+        self.user.avatar_url = (
+            f"https://d3qryaehitae4n.cloudfront.net/media/avatars/{self.user.id}/pic.jpg"
+        )
+        self.user.save(update_fields=["avatar_url"])
+
+        own_private_clip = Clip.objects.create(
+            creator=self.user,
+            title="My Private Clip",
+            caption="Private",
+            scholar_name="Amina Tester",
+            video_url="https://d3qryaehitae4n.cloudfront.net/media/videos/private_only.mp4",
+            verification_status=Clip.VerificationStatus.APPROVED,
+        )
+        Clip.objects.filter(id=own_private_clip.id).update(
+            video_file="videos/private_only.mp4"
+        )
+        own_shared_clip = Clip.objects.create(
+            creator=self.user,
+            title="My Shared Clip",
+            caption="Shared",
+            scholar_name="Amina Tester",
+            video_url="https://d3qryaehitae4n.cloudfront.net/media/videos/shared.mp4",
+            verification_status=Clip.VerificationStatus.APPROVED,
+        )
+        Clip.objects.filter(id=own_shared_clip.id).update(
+            video_file="videos/shared.mp4"
+        )
+
+        # Interactions on other_creator & other_clip
+        CreatorFollow.objects.create(follower=self.user, creator=other_creator)
+        ClipLike.objects.create(user=self.user, clip=other_clip)
+        SavedClip.objects.create(user=self.user, clip=other_clip)
+        Comment.objects.create(clip=other_clip, author=self.user, text="Beneficial reminder")
+
+        token = create_access_token(self.user)
+        deleted_keys: list[str] = []
+
+        with patch(
+            "apps.accounts.api.default_storage.delete",
+            side_effect=lambda key: deleted_keys.append(key),
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                resp = self.client.post(
+                    "/api/v1/profiles/me/delete",
+                    data=json.dumps(
+                        {
+                            "password": self.password,
+                            "confirm_text": "DELETE",
+                            "reason": "Taking a break",
+                        }
+                    ),
+                    content_type="application/json",
+                    HTTP_AUTHORIZATION=f"Bearer {token}",
+                    HTTP_HOST="localhost",
+                )
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["status"], "deleted")
+        self.assertFalse(User.objects.filter(id=self.user.id).exists())
+        self.assertFalse(Clip.objects.filter(id=own_private_clip.id).exists())
+
+        # Token is immediately invalid after deletion
+        r_after = self.client.get(
+            "/api/v1/profiles/me",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(r_after.status_code, 401)
+
+        # Counts on other creator & clip were recalculated accurately to 0
+        other_creator.refresh_from_db()
+        other_clip.refresh_from_db()
+        self.assertEqual(other_creator.followers_count, 0)
+        self.assertEqual(other_clip.likes_count, 0)
+        self.assertEqual(other_clip.saves_count, 0)
+        self.assertEqual(other_clip.comments_count, 0)
+
+        # Private avatar & unreferenced private clip were deleted; shared clip file was preserved
+        self.assertIn(f"avatars/{self.user.id}/pic.jpg", deleted_keys)
+        self.assertIn("videos/private_only.mp4", deleted_keys)
+        self.assertNotIn("videos/shared.mp4", deleted_keys)

@@ -6,22 +6,14 @@ from apps.feed.schemas import FeedClipSchema
 
 
 class SubmitClipInput(Schema):
-    format: Literal["REEL", "POST", "LECTURE URL"] = "REEL"
+    format: Literal["REEL", "POST"] = "REEL"
     aspect_ratio: Literal["9:16", "1:1"] = "9:16"
     caption: str = Field(..., min_length=1, max_length=1000)
-    duration_seconds: int = Field(default=60, ge=1, le=600)
-    trim_start_seconds: float = Field(default=0.0, ge=0.0)
-    trim_end_seconds: float = Field(default=120.0, ge=1.0, le=120.0)
-    was_auto_trimmed: bool = False
-    video_url: str = ""
-    poster_url: str = ""
-    storage_key: str = ""
-    lecture_url: str = ""
+    upload_ids: list[str] = Field(..., min_length=1, max_length=10)
     topics: list[str] = Field(default_factory=lambda: ["Quran Tadabbur"])
-    scholar_name: str = Field(default="", max_length=150)
-    quran_reference: str = ""
-    audio_track: str = ""
-    location_name: str = ""
+    quran_reference: str = Field(default="", max_length=140)
+    audio_track: str = Field(default="", max_length=200)
+    location_name: str = Field(default="", max_length=160)
     allow_tadabbur: bool = True
     share_global_explore: bool = True
     ai_audio_transcription: bool = True
@@ -30,7 +22,7 @@ class SubmitClipInput(Schema):
 class SubmitClipOutput(Schema):
     submission_id: str
     verification_status: str
-    estimated_verification_time: str
+    verification_step: str
     message: str
 
 

@@ -11,7 +11,7 @@ from django.utils import timezone
 from ninja import Router
 from apps.accounts.api import StructuredAPIError
 from apps.accounts.auth import get_optional_user, require_authenticated_user
-from apps.accounts.models import CreatorFollow
+from apps.accounts.models import CreatorFollow, User
 from apps.common.cdn import resolve_cdn_poster_url, resolve_cdn_video_url
 from apps.common.ratelimit import rate_limit
 from apps.common.realtime import get_events_since, publish_realtime_event
@@ -19,6 +19,10 @@ from apps.common.validators import clean_avatar_url, contains_profanity, parse_u
 from apps.content.models import Clip
 from apps.feed.api import slugify_scholar_name
 from apps.feed.schemas import FeedClipSchema
+from apps.moderation.models import ClipReport, ReviewTask
+from apps.moderation.schemas import ClipReportInput
+from apps.moderation.services import hide as hide_clip, send_to_review
+from apps.moderation.trust import compute_report_weight
 from .models import (
     ClipLike,
     ClipReshare,
@@ -273,6 +277,81 @@ def reshare_clip(request, clip_id: str):
         "clip_id": str(clip.id),
         "is_reshared": is_reshared,
         "reshares_count": live_reshares,
+    }
+
+
+@interactions_router.post("/clips/{clip_id}/report")
+@rate_limit("clip_report", limit=15, window_seconds=60)
+def report_clip(request: HttpRequest, clip_id: str, payload: ClipReportInput):
+    """
+    Protected Endpoint (§6.7): Submits a community report on an APPROVED clip (one per user per clip).
+    Automatically hides the clip (`HIDDEN_PENDING_REVIEW`) and opens a high-priority review task
+    once weighted reports reach >= 3.0, or immediately on an EXTREMISM report from a TRUSTED user.
+    """
+    from decimal import Decimal
+    from django.db.models import Sum
+
+    user = require_authenticated_user(request)
+    clip_uuid = _require_uuid(clip_id, "CLIP_NOT_FOUND", "Clip not found.")
+    clip = Clip.objects.filter(
+        id=clip_uuid,
+        verification_status=Clip.VerificationStatus.APPROVED,
+    ).first()
+    if not clip:
+        raise StructuredAPIError(
+            status_code=404,
+            code="CLIP_NOT_FOUND",
+            message="Clip not found.",
+        )
+
+    weight = compute_report_weight(user)
+    with transaction.atomic():
+        report_obj, created = ClipReport.objects.get_or_create(
+            clip=clip,
+            reporter=user,
+            defaults={
+                "category": payload.category,
+                "note": payload.note.strip()[:300],
+                "weight": weight,
+                "status": ClipReport.Status.OPEN,
+            },
+        )
+        if not created:
+            return {
+                "status": "already_reported",
+                "clip_id": str(clip.id),
+                "message": "You have already reported this clip. Our team will review it.",
+            }
+
+        total_weight = (
+            ClipReport.objects.filter(clip=clip, status=ClipReport.Status.OPEN)
+            .aggregate(total=Sum("weight"))
+            .get("total")
+            or Decimal("0.00")
+        )
+        is_trusted_extremism = payload.category == ClipReport.Category.EXTREMISM and (
+            user.trust_level == User.TrustLevel.TRUSTED or user.is_staff
+        )
+        if is_trusted_extremism or total_weight >= Decimal("3.00"):
+            hide_clip(clip, by="reports")
+            send_to_review(
+                clip,
+                kind=ReviewTask.Kind.REPORTED,
+                priority=100 if is_trusted_extremism else 80,
+                reviewer_note=f"Auto-hidden by community reports (weight={total_weight}, latest={payload.category}).",
+            )
+        else:
+            send_to_review(
+                clip,
+                kind=ReviewTask.Kind.REPORTED,
+                priority=80,
+                reviewer_note=f"Reported ({payload.category}, weight={total_weight}).",
+            )
+
+    return {
+        "status": "reported",
+        "clip_id": str(clip.id),
+        "message": "JazakAllahu khayran. Your report has been received and our team will review it.",
     }
 
 
@@ -945,12 +1024,7 @@ def get_saved_watch_queue(
         uploader_institute = (
             (clip.creator.institution or "").strip() if clip.creator else ""
         )
-        raw_speaker = (clip.scholar_name or "").strip()
-        speaker_citation = (
-            raw_speaker
-            if raw_speaker and raw_speaker.lower() != uploader_name.strip().lower()
-            else ""
-        )
+        speaker_citation = ""
 
         tags = (
             [str(t) for t in clip.topic_tags if str(t).strip()]
@@ -971,10 +1045,7 @@ def get_saved_watch_queue(
                 speaker_citation=speaker_citation,
                 topic_label=(clip.category_label or clip.filter_key or "Tadabbur").split("•")[0].strip(),
                 is_own_upload=bool(clip.creator_id == user.id),
-                is_verified=bool(
-                    clip.verification_status == Clip.VerificationStatus.APPROVED
-                    and ((clip.creator and clip.creator.is_verified_creator) or clip.verified_at is not None)
-                ),
+                is_verified=bool(clip.creator and clip.creator.is_verified_creator),
                 institute=uploader_institute,
                 avatar=uploader_avatar,
                 arabic_ayah=(clip.arabic_ayah or "").strip(),

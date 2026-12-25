@@ -36,6 +36,14 @@ else:
         "default": {
             "ENGINE": "django.db.backends.sqlite3",
             "NAME": BASE_DIR / "db.sqlite3",  # noqa: F405
+            "OPTIONS": {
+                "timeout": 30,
+                "init_command": (
+                    "PRAGMA journal_mode=WAL; "
+                    "PRAGMA synchronous=NORMAL; "
+                    "PRAGMA busy_timeout=30000;"
+                ),
+            },
         }
     }
 

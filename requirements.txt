@@ -22,6 +22,9 @@ boto3>=1.35.0
 # Observability (optional via SENTRY_DSN)
 sentry-sdk[django]>=2.19.0
 
+# AI Content Moderation (Google Gemini SDK)
+google-genai>=1.0.0
+
 # ASGI & Native WebSocket Server (/ws/interactions/)
 uvicorn>=0.32.0
 websockets>=13.0

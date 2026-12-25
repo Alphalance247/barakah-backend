@@ -14,7 +14,7 @@ from django.utils import timezone
 from ninja import File, Router, UploadedFile
 from apps.accounts.api import StructuredAPIError
 from apps.accounts.auth import get_optional_user, require_authenticated_user
-from apps.accounts.models import CreatorFollow
+from apps.accounts.models import CreatorFollow, User
 from apps.common.cdn import resolve_cdn_poster_url, resolve_cdn_video_url
 from apps.common.ratelimit import rate_limit
 from apps.common.validators import (
@@ -26,7 +26,25 @@ from apps.common.validators import (
 from apps.feed.api import slugify_scholar_name
 from apps.feed.schemas import FeedClipSchema
 from apps.interactions.models import ClipLike, ClipReshare, Collection, SavedClip
-from .models import Clip, ClipMediaAsset
+from apps.moderation.feedback import (
+    build_progress_steps,
+    build_rejection_feedback,
+    estimate_remaining_seconds,
+)
+from apps.moderation.models import Appeal, ReviewTask
+from apps.moderation.schemas import (
+    AppealInput,
+    SubmissionStatusResponseSchema,
+    SubmissionSummaryItemSchema,
+)
+from apps.moderation.services import (
+    get_media_preview_url,
+    save_to_quarantine,
+    send_to_review,
+)
+from apps.moderation.tasks import enqueue_verification
+from apps.moderation.trust import count_uploads_last_24h, get_daily_upload_limit
+from .models import Clip, ClipMediaAsset, ClipUploadAttachment, UploadedMedia
 from .schemas import (
     SubmitClipInput,
     SubmitClipOutput,
@@ -108,14 +126,37 @@ def _apply_library_filters_and_sort(
 
 
 @content_router.post("/upload-media")
-@rate_limit("content_upload_media", limit=15, window_seconds=60)
+@rate_limit("content_upload_media", limit=20, window_seconds=60)
 def upload_clip_media(request: HttpRequest, file: UploadedFile = File(...)):
     """
-    Protected Multipart Endpoint: Validates real binary contents (Pillow image decode / MP4-MOV-WebM
-    magic bytes) and the 50 MB size limit, stores via Django `default_storage` (S3 + CloudFront
-    when configured, or local MEDIA_ROOT in dev), and returns `default_storage.url(...)`.
+    Protected Multipart Endpoint:
+    - Requires a verified email and enforces trust-level daily upload quotas (§6.6).
+    - Validates real binary contents (Pillow decode / MP4-MOV-WebM magic bytes) and 50 MB limit.
+    - Stores strictly in PRIVATE quarantine storage (never public CloudFront until approved, fixes G1).
+    - Creates an `UploadedMedia` record owned by the caller and returns `upload_id` (fixes G3).
     """
-    require_authenticated_user(request)
+    user = require_authenticated_user(request)
+    if not user.is_email_verified:
+        raise StructuredAPIError(
+            status_code=403,
+            code="EMAIL_NOT_VERIFIED",
+            message="Please verify your email address before uploading content.",
+        )
+
+    daily_limit = get_daily_upload_limit(user)
+    if user.trust_level == User.TrustLevel.SUSPENDED or daily_limit <= 0:
+        raise StructuredAPIError(
+            status_code=403,
+            code="UPLOADS_SUSPENDED",
+            message="Uploading is currently paused for your account due to active community guideline strikes.",
+        )
+    if count_uploads_last_24h(user) >= daily_limit:
+        raise StructuredAPIError(
+            status_code=429,
+            code="DAILY_UPLOAD_LIMIT_REACHED",
+            message=f"You've reached your daily upload limit ({daily_limit} files per 24 hours). Please try again tomorrow.",
+        )
+
     try:
         media_kind, canonical_ext = validate_uploaded_media(
             file,
@@ -131,97 +172,339 @@ def upload_clip_media(request: HttpRequest, file: UploadedFile = File(...)):
             field_errors={"file": msg},
         ) from exc
 
-    now = timezone.now()
-    rel_path = f"uploads/clips/{now.year}/{now.month:02d}/{uuid.uuid4().hex}{canonical_ext}"
-    saved_key = default_storage.save(rel_path, file)
-    storage_url = default_storage.url(saved_key)
-    resolved_url = (
-        request.build_absolute_uri(storage_url)
-        if storage_url.startswith("/")
-        else storage_url
+    saved_key = save_to_quarantine(user.id, file, canonical_ext)
+    mime = getattr(file, "content_type", "") or (
+        "video/mp4" if media_kind == "video" else "image/jpeg"
+    )
+    upload = UploadedMedia.objects.create(
+        owner=user,
+        storage_key=saved_key,
+        media_type=media_kind,
+        mime=mime[:100],
+        size_bytes=int(getattr(file, "size", 0) or 0),
+        status=UploadedMedia.Status.UPLOADED,
     )
 
     return {
         "status": "uploaded",
-        "url": resolved_url,
-        "storage_key": saved_key,
+        "upload_id": str(upload.id),
         "media_type": media_kind,
-        "size_bytes": int(getattr(file, "size", 0) or 0),
+        "size_bytes": upload.size_bytes,
+        "preview_url": get_media_preview_url(
+            upload, viewer_user_id=str(user.id), request=request
+        ),
     }
 
 
 @content_router.post("/submit", response=SubmitClipOutput)
 @rate_limit("content_submit", limit=15, window_seconds=60)
-def submit_clip_for_verification(request, payload: SubmitClipInput):
+def submit_clip_for_verification(request: HttpRequest, payload: SubmitClipInput):
     """
-    Protected Endpoint: Receives the 2-step upload submission (Media Picker + Islamic Context & References),
-    stores it in the database under the authenticated user, and places it into the Sacred Verification queue.
+    Protected Endpoint: Attaches caller-owned quarantined `upload_ids` to a new `Clip`
+    with `verification_status=PROCESSING`, queues automated verification, and returns a truthful message.
     """
     user = require_authenticated_user(request)
-    first_topic = (payload.topics[0] if payload.topics else "quran").lower()
+    if not user.is_email_verified:
+        raise StructuredAPIError(
+            status_code=403,
+            code="EMAIL_NOT_VERIFIED",
+            message="Please verify your email address before submitting content.",
+        )
+    if user.trust_level == User.TrustLevel.SUSPENDED:
+        raise StructuredAPIError(
+            status_code=403,
+            code="UPLOADS_SUSPENDED",
+            message="Uploading is currently paused for your account.",
+        )
+
+    clean_caption = payload.caption.strip()
+    if not clean_caption:
+        raise StructuredAPIError(
+            status_code=400,
+            code="CAPTION_REQUIRED",
+            message="Please add a short caption or reflection before submitting.",
+            field_errors={"caption": "Caption cannot be empty."},
+        )
+
+    clean_topics = [t.strip() for t in (payload.topics or []) if t.strip()]
+    if not clean_topics:
+        raise StructuredAPIError(
+            status_code=400,
+            code="TOPICS_REQUIRED",
+            message="Please select at least one topic for your upload.",
+            field_errors={"topics": "Choose at least one topic."},
+        )
+
+    parsed_ids: list[uuid.UUID] = []
+    for raw_id in payload.upload_ids:
+        uid = parse_uuid_or_none(raw_id)
+        if uid is None:
+            raise StructuredAPIError(
+                status_code=400,
+                code="INVALID_UPLOAD_ID",
+                message="One of the uploaded files is invalid. Please upload your media again.",
+            )
+        if uid not in parsed_ids:
+            parsed_ids.append(uid)
+
+    first_topic = clean_topics[0].lower()
     filter_key = "quran"
     for candidate in ("prayer", "duas", "akhlaq", "seerah", "tazkiyah", "quran"):
         if candidate in first_topic:
             filter_key = candidate
             break
 
-    clean_scholar = payload.scholar_name.strip() or (user.full_name or user.username)
-    clip = Clip.objects.create(
-        creator=user,
-        format=Clip.FormatChoices.LECTURE_URL
-        if payload.format == "LECTURE URL"
-        else (
-            Clip.FormatChoices.POST
-            if payload.format == "POST"
-            else Clip.FormatChoices.REEL
-        ),
-        aspect_ratio=payload.aspect_ratio,
-        title=payload.caption[:75],
-        caption=payload.caption,
-        duration_seconds=min(payload.duration_seconds, 120),
-        video_url=payload.video_url.strip(),
-        poster_url=payload.poster_url.strip(),
-        lecture_source_url=payload.lecture_url,
-        filter_key=filter_key,
-        category_label=payload.topics[0] if payload.topics else "Tadabbur",
-        topic_tags=payload.topics,
-        scholar_name=clean_scholar,
-        quran_reference=payload.quran_reference,
-        audio_track=payload.audio_track,
-        location_name=payload.location_name,
-        allow_tadabbur=payload.allow_tadabbur,
-        share_global_explore=payload.share_global_explore,
-        ai_audio_transcription=payload.ai_audio_transcription,
-        verification_status=Clip.VerificationStatus.PENDING,
-    )
+    with transaction.atomic():
+        owned_uploads = list(
+            UploadedMedia.objects.select_for_update().filter(
+                id__in=parsed_ids,
+                owner=user,
+                status=UploadedMedia.Status.UPLOADED,
+            )
+        )
+        upload_by_id = {u.id: u for u in owned_uploads}
+        if len(upload_by_id) != len(parsed_ids):
+            raise StructuredAPIError(
+                status_code=400,
+                code="UPLOAD_NOT_OWNED_OR_USED",
+                message="Your uploaded media could not be attached. Please re-upload your file and try again.",
+            )
 
-    clean_storage_key = payload.storage_key.strip()
-    if clean_storage_key and default_storage.exists(clean_storage_key):
-        asset_type = (
-            ClipMediaAsset.MediaType.IMAGE
-            if clip.format == Clip.FormatChoices.POST and not clip.video_url
-            else ClipMediaAsset.MediaType.VIDEO
+        ordered_uploads = [upload_by_id[uid] for uid in parsed_ids]
+        has_video = any(u.media_type == UploadedMedia.MediaType.VIDEO for u in ordered_uploads)
+        resolved_format = (
+            Clip.FormatChoices.REEL
+            if (payload.format == "REEL" or has_video)
+            else Clip.FormatChoices.POST
         )
-        asset = ClipMediaAsset.objects.create(
-            clip=clip,
-            file=clean_storage_key,
-            media_type=asset_type,
-            duration_formatted=_format_duration_mmss(clip.duration_seconds),
+        if resolved_format == Clip.FormatChoices.REEL and len(ordered_uploads) > 1:
+            ordered_uploads = [
+                next(u for u in ordered_uploads if u.media_type == UploadedMedia.MediaType.VIDEO)
+            ]
+
+        clip = Clip.objects.create(
+            creator=user,
+            format=resolved_format,
+            aspect_ratio=payload.aspect_ratio,
+            title=clean_caption[:75],
+            caption=clean_caption,
+            # Duration will be measured & set by server S1 probe (fixes G2)
+            duration_seconds=1,
+            filter_key=filter_key,
+            category_label=clean_topics[0],
+            topic_tags=clean_topics,
+            scholar_name="",
+            quran_reference=payload.quran_reference.strip(),
+            audio_track=payload.audio_track.strip(),
+            location_name=payload.location_name.strip(),
+            allow_tadabbur=payload.allow_tadabbur,
+            share_global_explore=payload.share_global_explore,
+            ai_audio_transcription=payload.ai_audio_transcription,
+            verification_status=Clip.VerificationStatus.PROCESSING,
+            verification_step="file_check",
+            step_started_at=timezone.now(),
         )
-        # Attach directly to Clip.video_file / poster_image so Django Admin & APIs use `clip.video_file.url`
-        if asset_type == ClipMediaAsset.MediaType.VIDEO:
-            clip.video_file = clean_storage_key
-            clip.save()
-        else:
-            clip.poster_image = clean_storage_key
-            clip.save()
+
+        for idx, upload in enumerate(ordered_uploads):
+            ClipUploadAttachment.objects.create(clip=clip, media=upload, order_index=idx)
+            upload.status = UploadedMedia.Status.ATTACHED
+            upload.save(update_fields=["status", "updated_at"])
+
+        transaction.on_commit(lambda: enqueue_verification(str(clip.id)))
 
     return SubmitClipOutput(
         submission_id=str(clip.id),
         verification_status=clip.verification_status,
-        estimated_verification_time="~2 mins",
-        message="JazakAllahu Khayran! Your reflection is undergoing Automated Sacred Verification.",
+        verification_step=clip.verification_step,
+        message="Thanks! We're checking your upload. This usually takes a few minutes.",
     )
+
+
+SUBMISSION_STATUS_LABELS: dict[str, str] = {
+    Clip.VerificationStatus.PROCESSING: "Checking",
+    Clip.VerificationStatus.PENDING: "Under review",
+    Clip.VerificationStatus.NEEDS_REVIEW: "Under review",
+    Clip.VerificationStatus.AUTO_REJECTED: "Possible problem: being checked",
+    Clip.VerificationStatus.APPROVED: "Live",
+    Clip.VerificationStatus.REJECTED: "Not approved",
+    Clip.VerificationStatus.HIDDEN_PENDING_REVIEW: "Under review",
+    Clip.VerificationStatus.REMOVED: "Removed",
+    Clip.VerificationStatus.DRAFT: "Needs attention",
+}
+
+
+@content_router.get("/submissions", response=list[SubmissionSummaryItemSchema])
+@rate_limit("content_submissions_list", limit=90, window_seconds=60)
+def list_my_submissions(request: HttpRequest):
+    """Protected Endpoint: Returns the logged-in user's uploads with live verification status chips."""
+    user = require_authenticated_user(request)
+    clips = list(
+        Clip.objects.filter(creator=user)
+        .prefetch_related("upload_attachments__media")
+        .order_by("-created_at")[:50]
+    )
+    items: list[SubmissionSummaryItemSchema] = []
+    for c in clips:
+        thumb = resolve_cdn_poster_url(c.resolved_poster_url)
+        if not thumb:
+            first_att = c.upload_attachments.order_by("order_index").first()
+            if first_att:
+                thumb = get_media_preview_url(
+                    first_att.media, viewer_user_id=str(user.id), request=request
+                )
+        items.append(
+            SubmissionSummaryItemSchema(
+                id=str(c.id),
+                title=c.title or c.caption[:60],
+                format=c.format,
+                status=c.verification_status,
+                status_label=SUBMISSION_STATUS_LABELS.get(
+                    c.verification_status, c.verification_status.title()
+                ),
+                step=c.verification_step or "",
+                thumbnail_url=thumb,
+                rejection_code=c.rejection_code or "",
+                rejection_final=bool(c.rejection_final),
+                created_at_iso=c.created_at.isoformat(),
+            )
+        )
+    return items
+
+
+@content_router.get("/submissions/{clip_id}", response=SubmissionStatusResponseSchema)
+@rate_limit("content_submission_status", limit=180, window_seconds=60)
+def get_my_submission_status(request: HttpRequest, clip_id: str):
+    """
+    Protected Owner-Only Endpoint (R-2 & R-3):
+    Returns live server-driven verification steps, time estimate, and (when flagged/rejected)
+    the structured rejection feedback card. Never leaks AI scores or internal notes.
+    """
+    user = require_authenticated_user(request)
+    clip_uuid = parse_uuid_or_none(clip_id)
+    if clip_uuid is None:
+        raise StructuredAPIError(status_code=404, code="SUBMISSION_NOT_FOUND", message="Submission not found.")
+
+    clip = (
+        Clip.objects.filter(id=clip_uuid, creator=user)
+        .prefetch_related("upload_attachments__media")
+        .first()
+    )
+    if not clip:
+        raise StructuredAPIError(status_code=404, code="SUBMISSION_NOT_FOUND", message="Submission not found.")
+
+    attachments = list(clip.upload_attachments.order_by("order_index"))
+    is_image_post = clip.format == Clip.FormatChoices.POST or (
+        bool(attachments) and attachments[0].media.media_type == UploadedMedia.MediaType.IMAGE
+    )
+    media_urls = [
+        get_media_preview_url(att.media, viewer_user_id=str(user.id), request=request)
+        for att in attachments
+    ]
+    thumbnail_url = resolve_cdn_poster_url(clip.resolved_poster_url) or (
+        media_urls[0] if media_urls else ""
+    )
+    preview_for_rejection = media_urls[0] if media_urls else resolve_cdn_video_url(
+        clip.resolved_video_url, request=request
+    )
+
+    steps = build_progress_steps(
+        is_image_post=is_image_post,
+        current_step=clip.verification_step or "file_check",
+        status=clip.verification_status,
+    )
+    eta = estimate_remaining_seconds(
+        clip.verification_step or "file_check", clip.verification_status
+    )
+    rejection = build_rejection_feedback(clip, preview_url=preview_for_rejection)
+
+    return SubmissionStatusResponseSchema(
+        id=str(clip.id),
+        title=clip.title or clip.caption[:60],
+        caption=clip.caption,
+        format=clip.format,
+        status=clip.verification_status,
+        step=clip.verification_step or "",
+        steps=steps,
+        step_started_at=clip.step_started_at.isoformat() if clip.step_started_at else None,
+        eta_seconds=eta,
+        is_image_post=is_image_post,
+        media_count=len(attachments),
+        thumbnail_url=thumbnail_url,
+        media_urls=media_urls,
+        public_url=f"/feed?clip={clip.id}" if clip.verification_status == Clip.VerificationStatus.APPROVED else "",
+        rejection=rejection,
+        created_at_iso=clip.created_at.isoformat(),
+    )
+
+
+@content_router.post("/submissions/{clip_id}/appeal")
+@rate_limit("content_submission_appeal", limit=10, window_seconds=300)
+def submit_clip_appeal(request: HttpRequest, clip_id: str, payload: AppealInput):
+    """
+    Protected Endpoint (§6.9): Requests a one-time second review by a different human reviewer
+    for any final rejection (excluding DUPLICATE_REJECTED and TECHNICAL).
+    """
+    user = require_authenticated_user(request)
+    clip_uuid = parse_uuid_or_none(clip_id)
+    if clip_uuid is None:
+        raise StructuredAPIError(status_code=404, code="SUBMISSION_NOT_FOUND", message="Submission not found.")
+
+    clip = Clip.objects.filter(id=clip_uuid, creator=user).first()
+    if not clip:
+        raise StructuredAPIError(status_code=404, code="SUBMISSION_NOT_FOUND", message="Submission not found.")
+
+    if not clip.rejection_final or clip.verification_status not in (
+        Clip.VerificationStatus.REJECTED,
+        Clip.VerificationStatus.REMOVED,
+    ):
+        raise StructuredAPIError(
+            status_code=400,
+            code="APPEAL_NOT_ELIGIBLE",
+            message="Only final decisions can be appealed.",
+        )
+
+    if (clip.rejection_code or "").upper() in ("DUPLICATE_REJECTED", "TECHNICAL"):
+        raise StructuredAPIError(
+            status_code=400,
+            code="APPEAL_NOT_ELIGIBLE",
+            message="This rejection reason is not eligible for a second review.",
+        )
+
+    if Appeal.objects.filter(clip=clip).exists():
+        raise StructuredAPIError(
+            status_code=409,
+            code="ALREADY_APPEALED",
+            message="You have already requested a second review for this submission.",
+        )
+
+    last_done_task = (
+        ReviewTask.objects.filter(clip=clip, status=ReviewTask.Status.DONE)
+        .select_related("claimed_by")
+        .order_by("-done_at")
+        .first()
+    )
+    excluded = last_done_task.claimed_by if last_done_task else None
+
+    with transaction.atomic():
+        appeal = Appeal.objects.create(
+            clip=clip,
+            user=user,
+            message=payload.message.strip()[:300],
+            status=Appeal.Status.OPEN,
+        )
+        send_to_review(
+            clip,
+            kind=ReviewTask.Kind.APPEAL,
+            priority=60,
+            reviewer_note=f"Uploader appeal: {appeal.message}" if appeal.message else "Uploader requested second review.",
+            excluded_reviewer=excluded,
+        )
+
+    return {
+        "status": "appealed",
+        "appeal_id": str(appeal.id),
+        "message": "Your request for a second review has been received. A different reviewer will look at it within 24 hours.",
+    }
 
 
 @library_router.get("", response=LibraryResponseSchema)
@@ -287,14 +570,7 @@ def list_library_content(
             speaker_slug=c.creator.username
             if c.creator
             else _slugify_speaker(c.scholar_name),
-            speaker_citation=(
-                c.scholar_name.strip()
-                if c.scholar_name
-                and c.creator
-                and c.scholar_name.strip().lower()
-                != (c.creator.full_name or c.creator.username).strip().lower()
-                else ""
-            ),
+            speaker_citation="",
             duration=_format_duration_mmss(c.duration_seconds),
             duration_seconds=c.duration_seconds,
             views=_format_compact_views(c.views_count),
@@ -320,14 +596,7 @@ def list_library_content(
             speaker_slug=c.creator.username
             if c.creator
             else _slugify_speaker(c.scholar_name),
-            speaker_citation=(
-                c.scholar_name.strip()
-                if c.scholar_name
-                and c.creator
-                and c.scholar_name.strip().lower()
-                != (c.creator.full_name or c.creator.username).strip().lower()
-                else ""
-            ),
+            speaker_citation="",
             duration=_format_duration_mmss(c.duration_seconds),
             duration_seconds=c.duration_seconds,
             views=_format_compact_views(c.views_count),
@@ -515,14 +784,7 @@ def list_popular_this_week(
                 speaker_slug=clip.creator.username
                 if clip.creator
                 else _slugify_speaker(clip.scholar_name),
-                speaker_citation=(
-                    clip.scholar_name.strip()
-                    if clip.scholar_name
-                    and clip.creator
-                    and clip.scholar_name.strip().lower()
-                    != (clip.creator.full_name or clip.creator.username).strip().lower()
-                    else ""
-                ),
+                speaker_citation="",
                 duration=_format_duration_mmss(clip.duration_seconds),
                 duration_seconds=clip.duration_seconds,
                 views=f"{_format_compact_views(clip.views_count)} views",
@@ -701,12 +963,7 @@ def get_library_watch_queue(
         uploader_institute = (
             (clip.creator.institution or "").strip() if clip.creator else ""
         )
-        raw_speaker = (clip.scholar_name or "").strip()
-        speaker_citation = (
-            raw_speaker
-            if raw_speaker and raw_speaker.lower() != uploader_name.strip().lower()
-            else ""
-        )
+        speaker_citation = ""
 
         tags = (
             [str(t) for t in clip.topic_tags if str(t).strip()]
@@ -727,10 +984,7 @@ def get_library_watch_queue(
                 speaker_citation=speaker_citation,
                 topic_label=(clip.category_label or clip.filter_key or "Tadabbur").split("•")[0].strip(),
                 is_own_upload=bool(user and clip.creator_id == user.id),
-                is_verified=bool(
-                    clip.verification_status == Clip.VerificationStatus.APPROVED
-                    and ((clip.creator and clip.creator.is_verified_creator) or clip.verified_at is not None)
-                ),
+                is_verified=bool(clip.creator and clip.creator.is_verified_creator),
                 institute=uploader_institute,
                 avatar=uploader_avatar,
                 arabic_ayah=(clip.arabic_ayah or "").strip(),

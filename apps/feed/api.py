@@ -144,35 +144,28 @@ def _build_deck_ids(
     target_length: int,
 ) -> list[str]:
     """
-    Preserves existing ordered `existing_deck` slots and grows/trims cleanly to `target_length`.
-    Prioritizes unused catalog IDs first; if `target_length > len(catalog_ids)`, cycles through
-    `catalog_ids` while avoiding consecutive identical clips.
+    Preserves existing ordered unique `existing_deck` slots and fills up to
+    `min(target_length, len(unique catalog_ids))` without repeating the same clip.
     """
     if not catalog_ids or target_length <= 0:
         return []
 
     valid_set = set(catalog_ids)
-    deck = [cid for cid in existing_deck if cid in valid_set]
+    deck: list[str] = []
+    used_set: set[str] = set()
+    for cid in existing_deck:
+        if cid in valid_set and cid not in used_set:
+            deck.append(cid)
+            used_set.add(cid)
+            if len(deck) >= target_length:
+                return deck
 
-    if len(deck) > target_length:
-        return deck[:target_length]
-
-    used_set = set(deck)
     for cid in catalog_ids:
         if len(deck) >= target_length:
             break
         if cid not in used_set:
             deck.append(cid)
             used_set.add(cid)
-
-    cursor = 0
-    while len(deck) < target_length:
-        candidate = catalog_ids[cursor % len(catalog_ids)]
-        cursor += 1
-        if len(catalog_ids) > 1 and deck and deck[-1] == candidate:
-            candidate = catalog_ids[cursor % len(catalog_ids)]
-            cursor += 1
-        deck.append(candidate)
 
     return deck
 
@@ -616,12 +609,7 @@ def get_home_feed(
         uploader_institute = (
             (clip.creator.institution or "").strip() if clip.creator else ""
         )
-        raw_speaker = (clip.scholar_name or "").strip()
-        speaker_citation = (
-            raw_speaker
-            if raw_speaker and raw_speaker.lower() != uploader_name.strip().lower()
-            else ""
-        )
+        speaker_citation = ""
         tags = (
             [str(t) for t in clip.topic_tags if str(t).strip()]
             if isinstance(clip.topic_tags, list)
@@ -642,10 +630,7 @@ def get_home_feed(
                 speaker_citation=speaker_citation,
                 topic_label=topic_label,
                 is_own_upload=bool(user and clip.creator_id == user.id),
-                is_verified=bool(
-                    clip.verification_status == Clip.VerificationStatus.APPROVED
-                    and ((clip.creator and clip.creator.is_verified_creator) or clip.verified_at is not None)
-                ),
+                is_verified=bool(clip.creator and clip.creator.is_verified_creator),
                 institute=uploader_institute,
                 avatar=uploader_avatar,
                 arabic_ayah=(clip.arabic_ayah or "").strip(),

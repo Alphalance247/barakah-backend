@@ -5,6 +5,7 @@ __pycache__/
 *$py.class
 db.sqlite3
 media/
+private_quarantine/
 staticfiles/
 .env
 .dev_secret_key

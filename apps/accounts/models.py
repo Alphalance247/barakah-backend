@@ -22,6 +22,12 @@ class User(AbstractUser):
         THIRTY = 30, "30 clips / day"
         FIFTY = 50, "50 clips / day"
 
+    class TrustLevel(models.TextChoices):
+        RESTRICTED = "RESTRICTED", "Restricted (human review required)"
+        NEW = "NEW", "New member"
+        TRUSTED = "TRUSTED", "Trusted contributor"
+        SUSPENDED = "SUSPENDED", "Suspended from uploading"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     email = models.EmailField(unique=True, db_index=True)
     full_name = models.CharField(max_length=150)
@@ -44,10 +50,19 @@ class User(AbstractUser):
     badge_title = models.CharField(
         max_length=80,
         blank=True,
-        default="Verified Creator • Tadabbur",
+        default="",
     )
     specialty = models.CharField(max_length=80, blank=True, default="Tadabbur")
     institution = models.CharField(max_length=140, blank=True, default="")
+
+    # Internal Upload Trust & Moderation Counters (never shown as a public badge)
+    trust_level = models.CharField(
+        max_length=20,
+        choices=TrustLevel.choices,
+        default=TrustLevel.NEW,
+        db_index=True,
+    )
+    approved_uploads = models.PositiveIntegerField(default=0)
 
     # Mindful Consumption Preferences
     daily_watch_limit = models.PositiveSmallIntegerField(

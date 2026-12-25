@@ -39,6 +39,7 @@ LOCAL_APPS = [
     "apps.content",
     "apps.feed",
     "apps.interactions",
+    "apps.moderation",
 ]
 
 INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
@@ -238,8 +239,72 @@ S3_STORAGE_ENABLED = bool(
     )
 )
 
+# Google Gemini Automated Content Verification
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL_PRIMARY = os.getenv("GEMINI_MODEL_PRIMARY", "gemini-3.5-flash-lite").strip()
+GEMINI_MODEL_ESCALATION = os.getenv("GEMINI_MODEL_ESCALATION", "gemini-3.5-flash").strip()
+GEMINI_API_TIER = os.getenv("GEMINI_API_TIER", "free").strip().lower()
+ALLOW_FREE_TIER_WITH_REAL_DATA = os.getenv(
+    "ALLOW_FREE_TIER_WITH_REAL_DATA", "False"
+).lower() in ("true", "1", "yes")
+MODERATION_PROMPT_VERSION = "v1"
+MODERATION_SYNC_MODE = os.getenv("MODERATION_SYNC_MODE", "False").lower() in (
+    "true",
+    "1",
+    "yes",
+)
+
+# Private Quarantine Storage (never publicly served; moves to public S3/CloudFront only on APPROVE)
+QUARANTINE_ROOT = BASE_DIR / "private_quarantine"
+AWS_S3_QUARANTINE_ENABLED = os.getenv("AWS_S3_QUARANTINE_ENABLED", "False").lower() in (
+    "true",
+    "1",
+    "yes",
+)
+
 if S3_STORAGE_ENABLED:
     from boto3.s3.transfer import TransferConfig as _S3TransferConfig
+    from botocore.config import Config as _BotocoreConfig
+
+    # Single-stream sequential 5 MB multipart uploads + generous retries/timeouts prevent
+    # S3 `RequestTimeout` idle-socket errors when publishing videos over constrained uplinks.
+    _s3_transfer_cfg = _S3TransferConfig(
+        multipart_threshold=5 * 1024 * 1024,
+        multipart_chunksize=5 * 1024 * 1024,
+        max_concurrency=1,
+        use_threads=False,
+    )
+    _s3_client_cfg = _BotocoreConfig(
+        connect_timeout=30,
+        read_timeout=180,
+        retries={"max_attempts": 6, "mode": "standard"},
+    )
+    _quarantine_storage_cfg = (
+        {
+            "BACKEND": "storages.backends.s3.S3Storage",
+            "OPTIONS": {
+                "bucket_name": AWS_STORAGE_BUCKET_NAME,
+                "region_name": AWS_S3_REGION_NAME,
+                "endpoint_url": AWS_S3_ENDPOINT_URL,
+                "custom_domain": None,
+                "querystring_auth": True,
+                "querystring_expire": 300,
+                "default_acl": None,
+                "file_overwrite": False,
+                "location": "quarantine",
+                "transfer_config": _s3_transfer_cfg,
+                "client_config": _s3_client_cfg,
+            },
+        }
+        if AWS_S3_QUARANTINE_ENABLED
+        else {
+            "BACKEND": "django.core.files.storage.FileSystemStorage",
+            "OPTIONS": {
+                "location": str(QUARANTINE_ROOT),
+                "base_url": None,
+            },
+        }
+    )
 
     STORAGES = {
         "default": {
@@ -254,13 +319,25 @@ if S3_STORAGE_ENABLED:
                 "file_overwrite": False,
                 "object_parameters": AWS_S3_OBJECT_PARAMETERS,
                 "location": "media",
-                # Use 5 MB sequential/low-concurrency multipart uploads so larger videos
-                # don't hit S3 RequestTimeout on constrained uplinks.
-                "transfer_config": _S3TransferConfig(
-                    multipart_threshold=5 * 1024 * 1024,
-                    multipart_chunksize=5 * 1024 * 1024,
-                    max_concurrency=2,
-                ),
+                "transfer_config": _s3_transfer_cfg,
+                "client_config": _s3_client_cfg,
+            },
+        },
+        "quarantine": _quarantine_storage_cfg,
+        "staticfiles": {
+            "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
+        },
+    }
+else:
+    STORAGES = {
+        "default": {
+            "BACKEND": "django.core.files.storage.FileSystemStorage",
+        },
+        "quarantine": {
+            "BACKEND": "django.core.files.storage.FileSystemStorage",
+            "OPTIONS": {
+                "location": str(QUARANTINE_ROOT),
+                "base_url": None,
             },
         },
         "staticfiles": {

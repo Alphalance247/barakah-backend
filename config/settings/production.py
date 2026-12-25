@@ -95,8 +95,17 @@ _default_storage = (
     if "STORAGES" in globals()
     else {"BACKEND": "django.core.files.storage.FileSystemStorage"}
 )
+_quarantine_storage = (
+    STORAGES["quarantine"]  # noqa: F405
+    if "STORAGES" in globals() and "quarantine" in STORAGES  # noqa: F405
+    else {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+        "OPTIONS": {"location": str(QUARANTINE_ROOT), "base_url": None},  # noqa: F405
+    }
+)
 STORAGES = {
     "default": _default_storage,
+    "quarantine": _quarantine_storage,
     "staticfiles": {
         "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
     },

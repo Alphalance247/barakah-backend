@@ -49,10 +49,12 @@ class AuthUserPayload(Schema):
     country_code: str
     avatar_url: str = ""
     bio: str = ""
-    badge_title: str = "Verified Creator • Tadabbur"
+    badge_title: str = ""
     specialty: str = "Tadabbur"
     institution: str = ""
     is_email_verified: bool
+    is_staff: bool = False
+    role: str = "USER"
     onboarding_completed: bool
     selected_topic_slugs: list[str]
     daily_watch_limit: int
@@ -82,6 +84,12 @@ class UpdateProfileInput(Schema):
     notifications_enabled: bool | None = None
 
 
+class DeleteAccountInput(Schema):
+    password: str = Field(..., min_length=1, max_length=256)
+    confirm_text: str = Field(..., min_length=1, max_length=64)
+    reason: str = Field(default="", max_length=200)
+
+
 class ProfileMediaCardSchema(Schema):
     id: str
     tab: Literal["lectures", "saved", "submissions"]
@@ -96,6 +104,9 @@ class ProfileMediaCardSchema(Schema):
     views_or_submitted_label: str = "1.2k"
     topic_or_status_tag: str = "Tadabbur"
     is_draft_tag: bool = False
+    verification_status: str = ""
+    rejection_code: str = ""
+    rejection_final: bool = False
 
 
 class UserProfileOutput(Schema):
@@ -110,6 +121,8 @@ class UserProfileOutput(Schema):
     institution: str
     is_email_verified: bool = True
     is_verified_creator: bool
+    role: str = "USER"
+    is_staff: bool = False
     notifications_enabled: bool = False
     badge_title: str
     daily_watch_limit: int

@@ -7,6 +7,7 @@ from datetime import timedelta
 import logging
 import re
 import secrets
+from urllib.parse import urlparse
 import uuid
 from django.conf import settings
 from django.contrib.auth import authenticate, login as django_login, logout as django_logout
@@ -27,9 +28,15 @@ from apps.common.validators import (
     parse_uuid_or_none,
     validate_uploaded_media,
 )
-from apps.content.models import Topic, Clip
+from apps.content.models import Topic, Clip, ClipMediaAsset
 from apps.feed.schemas import FeedClipSchema
-from apps.interactions.models import ClipLike, ClipReshare, SavedClip
+from apps.interactions.models import (
+    ClipLike,
+    ClipReshare,
+    Comment,
+    CommentLike,
+    SavedClip,
+)
 from .auth import (
     create_access_token,
     get_jwt_expiry_seconds,
@@ -56,6 +63,7 @@ from .schemas import (
     AuthUserPayload,
     UpdateWatchLimitInput,
     UpdateProfileInput,
+    DeleteAccountInput,
     ProfileMediaCardSchema,
     UserProfileOutput,
     CreatorMediaItemSchema,
@@ -260,10 +268,12 @@ def _build_auth_payload(user: User) -> AuthUserPayload:
         country_code=user.country_code,
         avatar_url=_clean_avatar_url(user.avatar_url),
         bio=user.bio or "",
-        badge_title=user.badge_title or "Verified Creator • Tadabbur",
+        badge_title=user.badge_title or "",
         specialty=user.specialty or "Tadabbur",
         institution=user.institution or "",
         is_email_verified=user.is_email_verified,
+        is_staff=bool(user.is_staff or user.is_superuser),
+        role=user.role,
         onboarding_completed=user.onboarding_completed,
         selected_topic_slugs=list(user.selected_topic_slugs or []),
         daily_watch_limit=user.daily_watch_limit,
@@ -740,17 +750,32 @@ def _serialize_user_profile(user: User) -> UserProfileOutput:
             )
         )
 
-    # 3. User's real Submissions (pending/rejected clips submitted by this user; zero fake "pm-pending-default" card)
+    # 3. User's real Submissions (all non-approved verification statuses for Profile -> My Submissions)
     pending_clips = list(
         Clip.objects.filter(
             creator=user,
             verification_status__in=[
+                Clip.VerificationStatus.PROCESSING,
                 Clip.VerificationStatus.PENDING,
+                Clip.VerificationStatus.NEEDS_REVIEW,
+                Clip.VerificationStatus.AUTO_REJECTED,
                 Clip.VerificationStatus.DRAFT,
                 Clip.VerificationStatus.REJECTED,
+                Clip.VerificationStatus.HIDDEN_PENDING_REVIEW,
+                Clip.VerificationStatus.REMOVED,
             ],
-        ).order_by("-created_at")[:24]
+        ).order_by("-created_at")[:30]
     )
+    status_chip_map = {
+        Clip.VerificationStatus.PROCESSING: "Checking",
+        Clip.VerificationStatus.PENDING: "Under review",
+        Clip.VerificationStatus.NEEDS_REVIEW: "Under review",
+        Clip.VerificationStatus.AUTO_REJECTED: "Possible problem",
+        Clip.VerificationStatus.REJECTED: "Not approved",
+        Clip.VerificationStatus.HIDDEN_PENDING_REVIEW: "Under review",
+        Clip.VerificationStatus.REMOVED: "Removed",
+        Clip.VerificationStatus.DRAFT: "Needs attention",
+    }
     submission_cards: list[ProfileMediaCardSchema] = [
         ProfileMediaCardSchema(
             id=str(pc.id),
@@ -759,15 +784,34 @@ def _serialize_user_profile(user: User) -> UserProfileOutput:
             image_url=pc.resolved_poster_url,
             video_url=resolve_cdn_video_url(pc.resolved_video_url),
             alt=pc.title,
-            top_badge_label=pc.verification_status.title(),
+            top_badge_label=status_chip_map.get(
+                pc.verification_status, pc.verification_status.title()
+            ),
             top_badge_variant="admonition",
-            duration_or_queue_label="In Queue"
-            if pc.verification_status == Clip.VerificationStatus.PENDING
-            else pc.verification_status.title(),
+            duration_or_queue_label=status_chip_map.get(
+                pc.verification_status, pc.verification_status.title()
+            ),
             is_pending_card=True,
-            views_or_submitted_label="Submitted for review",
-            topic_or_status_tag=pc.verification_status.title(),
+            views_or_submitted_label=(
+                "Checking your upload…"
+                if pc.verification_status == Clip.VerificationStatus.PROCESSING
+                else (
+                    "Team checking (not final)"
+                    if pc.verification_status == Clip.VerificationStatus.AUTO_REJECTED
+                    else (
+                        "Tap to see reason & fix"
+                        if pc.verification_status in (Clip.VerificationStatus.REJECTED, Clip.VerificationStatus.REMOVED)
+                        else "Under review"
+                    )
+                )
+            ),
+            topic_or_status_tag=status_chip_map.get(
+                pc.verification_status, pc.verification_status.title()
+            ),
             is_draft_tag=True,
+            verification_status=pc.verification_status,
+            rejection_code=pc.rejection_code or "",
+            rejection_final=bool(pc.rejection_final),
         )
         for pc in pending_clips
     ]
@@ -790,8 +834,10 @@ def _serialize_user_profile(user: User) -> UserProfileOutput:
         institution=user.institution or "Barakah Sanctuary",
         is_email_verified=user.is_email_verified,
         is_verified_creator=user.is_verified_creator,
+        role=user.role,
+        is_staff=bool(user.is_staff or user.is_superuser),
         notifications_enabled=bool(getattr(user, "notifications_enabled", False)),
-        badge_title=user.badge_title or "Verified Creator • Tadabbur",
+        badge_title=user.badge_title or "",
         daily_watch_limit=user.daily_watch_limit,
         extra_quota_granted=int(watch_session.extra_quota_granted),
         effective_limit=int(watch_session.effective_limit),
@@ -965,13 +1011,221 @@ def upload_my_avatar(request: HttpRequest, file: UploadedFile = File(...)):
     return _serialize_user_profile(user)
 
 
+def _extract_user_avatar_storage_key(avatar_url: str, user_id) -> str | None:
+    """Extracts the relative storage key for a user's private avatar (`avatars/<user_id>/...`)."""
+    clean = (avatar_url or "").strip()
+    if not clean:
+        return None
+    path = urlparse(clean).path.lstrip("/")
+    if path.startswith("media/"):
+        path = path[len("media/") :]
+    expected_prefix = f"avatars/{user_id}/"
+    if path.startswith(expected_prefix) and ".." not in path:
+        return path
+    return None
+
+
+@profiles_router.post("/me/delete")
+@rate_limit("account_delete", limit=5, window_seconds=300)
+def delete_my_account(
+    request: HttpRequest,
+    response: HttpResponse,
+    payload: DeleteAccountInput,
+):
+    """
+    Protected Endpoint: Permanently deletes the authenticated user's account, personal data,
+    saved collections, comments, uploads, and private S3 media after verifying their current
+    password and explicit `"DELETE"` confirmation. Also recalculates affected counts on remaining
+    clips and creator profiles so aggregate metrics never drift.
+    """
+    user = require_authenticated_user(request)
+    if user.is_superuser:
+        raise StructuredAPIError(
+            status_code=403,
+            code="SUPERUSER_DELETE_BLOCKED",
+            message="Administrator accounts must be removed from the admin console.",
+        )
+
+    if payload.confirm_text.strip().upper() != "DELETE":
+        raise StructuredAPIError(
+            status_code=400,
+            code="INVALID_CONFIRMATION",
+            message='Please type "DELETE" to confirm permanent account removal.',
+            field_errors={
+                "confirm_text": 'Type "DELETE" in all caps to confirm.'
+            },
+        )
+
+    if not user.check_password(payload.password):
+        raise StructuredAPIError(
+            status_code=401,
+            code="INVALID_PASSWORD",
+            message="Incorrect password. Please check your password and try again.",
+            field_errors={"password": "Incorrect password."},
+        )
+
+    user_id = user.id
+    optional_reason = (payload.reason or "").strip()[:200]
+    keys_to_delete: list[str] = []
+
+    with transaction.atomic():
+        user_clips = list(
+            Clip.objects.filter(creator=user).only("id", "video_file", "poster_image")
+        )
+        user_clip_ids = {c.id for c in user_clips}
+
+        # Collect affected IDs on OTHER users' clips, comments, and profiles before cascade delete
+        liked_clip_ids = set(
+            ClipLike.objects.filter(user=user)
+            .exclude(clip_id__in=user_clip_ids)
+            .values_list("clip_id", flat=True)
+        )
+        saved_clip_ids = set(
+            SavedClip.objects.filter(user=user)
+            .exclude(clip_id__in=user_clip_ids)
+            .values_list("clip_id", flat=True)
+        )
+        reshared_clip_ids = set(
+            ClipReshare.objects.filter(user=user)
+            .exclude(clip_id__in=user_clip_ids)
+            .values_list("clip_id", flat=True)
+        )
+        commented_clip_ids = set(
+            Comment.objects.filter(author=user)
+            .exclude(clip_id__in=user_clip_ids)
+            .values_list("clip_id", flat=True)
+        )
+        liked_comment_ids = set(
+            CommentLike.objects.filter(user=user)
+            .exclude(comment__author=user)
+            .exclude(comment__clip_id__in=user_clip_ids)
+            .values_list("comment_id", flat=True)
+        )
+        followed_creator_ids = set(
+            CreatorFollow.objects.filter(follower=user).values_list(
+                "creator_id", flat=True
+            )
+        )
+        follower_user_ids = set(
+            CreatorFollow.objects.filter(creator=user).values_list(
+                "follower_id", flat=True
+            )
+        )
+
+        # Gather candidate S3 storage keys owned by this user
+        candidate_media_keys: set[str] = set()
+        avatar_key = _extract_user_avatar_storage_key(user.avatar_url, user_id)
+        if avatar_key:
+            keys_to_delete.append(avatar_key)
+
+        for clip in user_clips:
+            if clip.video_file and clip.video_file.name:
+                candidate_media_keys.add(clip.video_file.name)
+            if clip.poster_image and clip.poster_image.name:
+                candidate_media_keys.add(clip.poster_image.name)
+
+        for asset_name in ClipMediaAsset.objects.filter(
+            clip_id__in=user_clip_ids
+        ).values_list("file", flat=True):
+            if asset_name:
+                candidate_media_keys.add(asset_name)
+
+        # Permanently delete the User row (cascades all owned clips, collections, saves, follows, sessions, OTPs)
+        user.delete()
+
+        # Only delete S3 media keys that are no longer referenced by ANY remaining clip or media asset
+        if candidate_media_keys:
+            still_referenced_videos = set(
+                Clip.objects.filter(video_file__in=candidate_media_keys).values_list(
+                    "video_file", flat=True
+                )
+            )
+            still_referenced_posters = set(
+                Clip.objects.filter(poster_image__in=candidate_media_keys).values_list(
+                    "poster_image", flat=True
+                )
+            )
+            still_referenced_assets = set(
+                ClipMediaAsset.objects.filter(
+                    file__in=candidate_media_keys
+                ).values_list("file", flat=True)
+            )
+            shared_keys = (
+                still_referenced_videos
+                | still_referenced_posters
+                | still_referenced_assets
+            )
+            keys_to_delete.extend(sorted(candidate_media_keys - shared_keys))
+
+        # Recalculate exact live counts on affected remaining records
+        for cid in liked_clip_ids:
+            Clip.objects.filter(id=cid).update(
+                likes_count=ClipLike.objects.filter(clip_id=cid).count()
+            )
+        for cid in saved_clip_ids:
+            Clip.objects.filter(id=cid).update(
+                saves_count=SavedClip.objects.filter(clip_id=cid)
+                .values("user_id")
+                .distinct()
+                .count()
+            )
+        for cid in reshared_clip_ids:
+            Clip.objects.filter(id=cid).update(
+                reshares_count=ClipReshare.objects.filter(clip_id=cid).count()
+            )
+        for cid in commented_clip_ids:
+            Clip.objects.filter(id=cid).update(
+                comments_count=Comment.objects.filter(
+                    clip_id=cid, is_hidden_by_moderation=False
+                ).count()
+            )
+        for com_id in liked_comment_ids:
+            Comment.objects.filter(id=com_id).update(
+                likes_count=CommentLike.objects.filter(comment_id=com_id).count()
+            )
+        for uid in followed_creator_ids:
+            User.objects.filter(id=uid).update(
+                followers_count=CreatorFollow.objects.filter(creator_id=uid).count()
+            )
+        for uid in follower_user_ids:
+            User.objects.filter(id=uid).update(
+                following_count=CreatorFollow.objects.filter(follower_id=uid).count()
+            )
+
+        if keys_to_delete:
+            def _cleanup_storage_keys(keys: list[str]) -> None:
+                for storage_key in keys:
+                    try:
+                        default_storage.delete(storage_key)
+                    except Exception:
+                        logger.warning(
+                            "Failed to delete S3 object %s during account deletion",
+                            storage_key,
+                            exc_info=True,
+                        )
+
+            transaction.on_commit(lambda: _cleanup_storage_keys(list(keys_to_delete)))
+
+    django_logout(request)
+    response.delete_cookie("barakah_http_token", path="/")
+    response.delete_cookie("barakah_client_token", path="/")
+    response.delete_cookie("barakah_access_token", path="/")
+
+    logger.info(
+        "Account permanently deleted (user_id=%s, reason=%s, media_cleaned=%d)",
+        user_id,
+        optional_reason or "unspecified",
+        len(keys_to_delete),
+    )
+    return {
+        "status": "deleted",
+        "message": "Your Barakah account and personal data have been permanently removed.",
+    }
+
+
 def _extract_speaker_citation(clip: Clip, uploader_name: str) -> str:
-    raw_speaker = (clip.scholar_name or "").strip()
-    if not raw_speaker:
-        return ""
-    if raw_speaker.lower() == (uploader_name or "").strip().lower():
-        return ""
-    return raw_speaker
+    """Speaker citation UI is disabled for now; always return empty string."""
+    return ""
 
 
 @profiles_router.get("/creators/{username}", response=PublicCreatorProfileOutput)
@@ -1221,10 +1475,7 @@ def get_creator_watch_queue(
                 speaker_citation=_extract_speaker_citation(clip, creator_display),
                 topic_label=(clip.category_label or clip.filter_key or "Tadabbur").split("•")[0].strip(),
                 is_own_upload=bool(current_user and current_user.id == creator.id),
-                is_verified=bool(
-                    clip.verification_status == Clip.VerificationStatus.APPROVED
-                    and (creator.is_verified_creator or clip.verified_at is not None)
-                ),
+                is_verified=bool(creator.is_verified_creator),
                 institute=(creator.institution or "").strip(),
                 avatar=_clean_avatar_url(creator.avatar_url),
                 arabic_ayah=(clip.arabic_ayah or "").strip(),
