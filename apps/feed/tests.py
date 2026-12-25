@@ -301,3 +301,162 @@ class FeedAndInteractionTests(TestCase):
         r_health = self.client.get("/api/v1/health", HTTP_HOST="localhost")
         self.assertEqual(r_health.status_code, 200)
         self.assertEqual(r_health.json()["max_clip_duration_seconds"], 120)
+
+
+class FeedRankingTests(TestCase):
+    """Tests for Barakah's personalized multi-signal feed ranking & per-user shuffling engine."""
+
+    def setUp(self):
+        self.client = Client()
+        self.creator_ng = User.objects.create_user(
+            username="creator_ng",
+            email="c_ng@example.com",
+            password="StrongPassword123!",
+            full_name="Creator NG",
+            country_code="NG",
+            is_email_verified=True,
+            onboarding_completed=True,
+        )
+        self.creator_gb = User.objects.create_user(
+            username="creator_gb",
+            email="c_gb@example.com",
+            password="StrongPassword123!",
+            full_name="Creator GB",
+            country_code="GB",
+            is_email_verified=True,
+            onboarding_completed=True,
+        )
+        self.user_a = User.objects.create_user(
+            username="rank_user_a",
+            email="rank_a@example.com",
+            password="StrongPassword123!",
+            full_name="User A",
+            country_code="NG",
+            selected_topic_slugs=["quran"],
+            is_email_verified=True,
+            onboarding_completed=True,
+        )
+        self.user_b = User.objects.create_user(
+            username="rank_user_b",
+            email="rank_b@example.com",
+            password="StrongPassword123!",
+            full_name="User B",
+            country_code="GB",
+            selected_topic_slugs=["seerah"],
+            is_email_verified=True,
+            onboarding_completed=True,
+        )
+
+        # Seed 25 diverse approved clips across topics & locations
+        topics = ["quran", "prayer", "duas", "seerah", "tazkiyah"]
+        self.clips = []
+        for i in range(25):
+            t = topics[i % len(topics)]
+            creator = self.creator_ng if i % 2 == 0 else self.creator_gb
+            clip = Clip.objects.create(
+                creator=creator,
+                title=f"Reflection {i} on {t}",
+                caption=f"Beneficial reminder {i} about {t} and tahajjud" if t == "prayer" else f"Reminder {i} on {t}",
+                format=Clip.FormatChoices.REEL,
+                video_url=f"https://cdn.example.com/media/videos/rank_{i}.mp4",
+                filter_key=t,
+                category_label=t.title(),
+                topic_tags=[t],
+                location_name="Lagos" if i % 2 == 0 else "London",
+                verification_status=Clip.VerificationStatus.APPROVED,
+            )
+            self.clips.append(clip)
+
+    def _headers(self, user: User) -> dict[str, str]:
+        return {
+            "HTTP_AUTHORIZATION": f"Bearer {create_access_token(user)}",
+            "HTTP_HOST": "localhost",
+        }
+
+    def test_different_users_receive_different_top_10_order(self):
+        r_a = self.client.get("/api/v1/feed/?tab=explore&limit=10", **self._headers(self.user_a))
+        r_b = self.client.get("/api/v1/feed/?tab=explore&limit=10", **self._headers(self.user_b))
+        self.assertEqual(r_a.status_code, 200)
+        self.assertEqual(r_b.status_code, 200)
+
+        ids_a = [c["id"] for c in r_a.json()["clips"]]
+        ids_b = [c["id"] for c in r_b.json()["clips"]]
+        self.assertEqual(len(ids_a), 10)
+        self.assertEqual(len(ids_b), 10)
+        self.assertNotEqual(ids_a, ids_b)
+
+    def test_different_guest_sessions_get_different_order_and_stable_pagination(self):
+        g1_p1 = self.client.get(
+            "/api/v1/feed/?tab=explore&limit=10&session_seed=browser-alpha",
+            HTTP_HOST="localhost",
+        )
+        g1_p2 = self.client.get(
+            "/api/v1/feed/?tab=explore&limit=10&cursor=10&session_seed=browser-alpha",
+            HTTP_HOST="localhost",
+        )
+        g2_p1 = self.client.get(
+            "/api/v1/feed/?tab=explore&limit=10&session_seed=browser-beta",
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(g1_p1.status_code, 200)
+        self.assertEqual(g1_p2.status_code, 200)
+        self.assertEqual(g2_p1.status_code, 200)
+
+        ids_g1_p1 = [c["id"] for c in g1_p1.json()["clips"]]
+        ids_g1_p2 = [c["id"] for c in g1_p2.json()["clips"]]
+        ids_g2_p1 = [c["id"] for c in g2_p1.json()["clips"]]
+
+        # Two guest browsers must NOT see the exact same top-10 sequence
+        self.assertNotEqual(ids_g1_p1, ids_g2_p1)
+        # Paginating within the same guest session returns zero duplicates
+        self.assertEqual(len(set(ids_g1_p1) & set(ids_g1_p2)), 0)
+
+    def test_library_search_signal_recorded_and_boosts_matching_clips(self):
+        from apps.feed.models import UserSearchSignal
+
+        # User searches for "tahajjud" in Library
+        search_resp = self.client.get(
+            "/api/v1/library/?q=tahajjud&topic=prayer",
+            **self._headers(self.user_a),
+        )
+        self.assertEqual(search_resp.status_code, 200)
+        self.assertTrue(
+            UserSearchSignal.objects.filter(
+                user=self.user_a, query="tahajjud", topic_filter="prayer"
+            ).exists()
+        )
+
+        # Feed should strongly surface prayer/tahajjud or quran interest clips in top 10
+        feed_resp = self.client.get(
+            "/api/v1/feed/?tab=explore&limit=10",
+            **self._headers(self.user_a),
+        )
+        self.assertEqual(feed_resp.status_code, 200)
+        top_topics = [c["topic_label"].lower() for c in feed_resp.json()["clips"]]
+        matching_count = sum(1 for t in top_topics if t in ("prayer", "quran"))
+        self.assertGreaterEqual(matching_count, 5)
+
+    def test_previously_watched_clips_from_prior_day_demoted_behind_unseen(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.feed.models import DailyWatchSession
+
+        # Mark first 15 clips as watched yesterday
+        yesterday = timezone.localdate() - timedelta(days=1)
+        watched_yesterday = [str(c.id) for c in self.clips[:15]]
+        DailyWatchSession.objects.create(
+            user=self.user_b,
+            fajr_cycle_date=yesterday,
+            watched_clip_ids=watched_yesterday,
+            watched_count=15,
+        )
+
+        feed_resp = self.client.get(
+            "/api/v1/feed/?tab=explore&limit=10",
+            **self._headers(self.user_b),
+        )
+        self.assertEqual(feed_resp.status_code, 200)
+        top_10_ids = [c["id"] for c in feed_resp.json()["clips"]]
+        unseen_set = {str(c.id) for c in self.clips[15:]}
+        # Every single clip in top 10 should come from the 10 unseen clips!
+        self.assertEqual(set(top_10_ids), unseen_set)

@@ -527,6 +527,9 @@ def list_library_content(
     user = get_optional_user(request)
     saved_clip_ids: set[str] = set()
     if user:
+        from apps.feed.ranking import record_user_search_signal
+
+        record_user_search_signal(user, query=q, topic_filter=topic)
         saved_clip_ids = {
             str(cid)
             for cid in SavedClip.objects.filter(user=user).values_list(
@@ -723,6 +726,9 @@ def list_popular_this_week(
     user = get_optional_user(request)
     saved_clip_ids: set[str] = set()
     if user:
+        from apps.feed.ranking import record_user_search_signal
+
+        record_user_search_signal(user, query=q, topic_filter=category)
         saved_clip_ids = {
             str(cid)
             for cid in SavedClip.objects.filter(user=user).values_list(

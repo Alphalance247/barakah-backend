@@ -38,6 +38,7 @@ from apps.common.validators import clean_avatar_url, parse_uuid_or_none
 from apps.content.models import Clip
 from apps.interactions.models import ClipLike, ClipReshare, SavedClip
 from .models import DailyWatchSession
+from .ranking import rank_feed_candidates
 from .schemas import FiniteFeedResponse, FeedClipSchema
 
 feed_router = Router()
@@ -235,6 +236,51 @@ def _sync_user_daily_deck(
     return raw_deck, watched_slots, carried
 
 
+CANDIDATE_RANKING_FIELDS = (
+    "id",
+    "creator_id",
+    "creator__country_code",
+    "filter_key",
+    "category_label",
+    "topic_tags",
+    "location_name",
+    "title",
+    "caption",
+    "likes_count",
+    "saves_count",
+    "comments_count",
+    "reshares_count",
+    "views_count",
+    "created_at",
+)
+
+
+def _get_ranked_catalog_ids(
+    base_qs,
+    *,
+    user,
+    cycle_date,
+    effective_limit: int,
+    seed_override: int | str | None = None,
+    tz_name: str = "",
+    avoid_first_id: str = "",
+) -> list[str]:
+    """
+    Fetches lightweight candidate metadata (never full ORM models) and runs the
+    multi-signal personalized ranking + per-user stochastic exploration engine.
+    """
+    pool_limit = min(max(effective_limit * 5, 200), 300)
+    candidates = list(base_qs.values(*CANDIDATE_RANKING_FIELDS)[:pool_limit])
+    return rank_feed_candidates(
+        candidates,
+        user=user,
+        cycle_date=cycle_date,
+        seed_override=seed_override,
+        tz_name=tz_name,
+        avoid_first_id=avoid_first_id,
+    )
+
+
 def _file_chunk_iterator(
     file_path: Path,
     offset: int,
@@ -337,6 +383,7 @@ def get_home_feed(
     limit: int = DEFAULT_PAGE_SIZE,
     focus_clip_id: str = "",
     refresh_seed: int | None = None,
+    session_seed: str = "",
     tz: str = "",
 ):
     """
@@ -460,26 +507,31 @@ def get_home_feed(
                 reset_time_label=reset_label,
                 clips=[],
             )
-        followed_ids = [
-            str(cid)
-            for cid in base_approved_qs.filter(
-                creator_id__in=followed_creator_ids
-            ).values_list("id", flat=True)[: max(effective_limit, 60)]
-        ]
-        if refresh_seed is not None and len(followed_ids) > 1:
-            rng = random.Random(int(refresh_seed))
-            rng.shuffle(followed_ids)
+        followed_ids = _get_ranked_catalog_ids(
+            base_approved_qs.filter(creator_id__in=followed_creator_ids),
+            user=user,
+            cycle_date=cycle_date,
+            effective_limit=max(effective_limit, 60),
+            seed_override=refresh_seed if refresh_seed is not None else (session_seed.strip() or None),
+            tz_name=tz,
+        )
         deck_ids = followed_ids[:remaining]
         watched_slots: set[int] = set()
         carried_watched = 0
     else:
-        # Query ONLY UUIDs (never hydrate full Clip rows for the whole catalog)
-        catalog_ids = [
-            str(cid)
-            for cid in base_approved_qs.values_list("id", flat=True)[
-                : max(effective_limit * 3, 150)
-            ]
-        ]
+        effective_seed: int | str | None = (
+            refresh_seed
+            if refresh_seed is not None
+            else (session_seed.strip() or None)
+        )
+        catalog_ids = _get_ranked_catalog_ids(
+            base_approved_qs,
+            user=user,
+            cycle_date=cycle_date,
+            effective_limit=effective_limit,
+            seed_override=effective_seed,
+            tz_name=tz,
+        )
 
         if watch_session:
             with transaction.atomic():
@@ -493,9 +545,6 @@ def get_home_feed(
                 )
                 watched_today = carried_watched + len(watched_slots)
         else:
-            if refresh_seed is not None and len(catalog_ids) > 1:
-                rng = random.Random(int(refresh_seed))
-                rng.shuffle(catalog_ids)
             carried_watched = 0
             deck_ids = _build_deck_ids([], catalog_ids, effective_limit)
             watched_slots = set()
@@ -826,16 +875,19 @@ def extend_daily_watch_session(
         session_obj.extra_quota_granted = current_extra + granted
         session_obj.save(update_fields=["extra_quota_granted", "updated_at"])
 
-        catalog_ids = [
-            str(cid)
-            for cid in Clip.objects.filter(
+        cycle_date, _ = compute_current_fajr_cycle(tz)
+        catalog_ids = _get_ranked_catalog_ids(
+            Clip.objects.filter(
                 verification_status=Clip.VerificationStatus.APPROVED,
                 format=Clip.FormatChoices.REEL,
             )
             .exclude(video_url="")
-            .order_by("-created_at")
-            .values_list("id", flat=True)[: max(session_obj.effective_limit * 2, 120)]
-        ]
+            .order_by("-created_at"),
+            user=user,
+            cycle_date=cycle_date,
+            effective_limit=session_obj.effective_limit,
+            tz_name=tz,
+        )
         deck_ids, watched_slots, carried = _sync_user_daily_deck(
             session_obj,
             catalog_ids=catalog_ids,
@@ -888,34 +940,42 @@ def refresh_daily_feed(
         }
 
     with transaction.atomic():
+        cycle_date, _ = compute_current_fajr_cycle(tz)
         session_obj = get_or_create_fajr_watch_session(user, tz_name=tz, for_update=True)
-        catalog_ids = [
-            str(cid)
-            for cid in Clip.objects.filter(
+        base_refresh_qs = (
+            Clip.objects.filter(
                 verification_status=Clip.VerificationStatus.APPROVED,
                 format=Clip.FormatChoices.REEL,
             )
             .exclude(video_url="")
             .order_by("-created_at")
-            .values_list("id", flat=True)[: max(session_obj.effective_limit * 3, 150)]
-        ]
+        )
+        old_deck = [str(cid) for cid in (session_obj.session_deck_ids or [])]
+        old_top_id = old_deck[0] if old_deck else ""
+
+        ranked_ids = _get_ranked_catalog_ids(
+            base_refresh_qs,
+            user=user,
+            cycle_date=cycle_date,
+            effective_limit=session_obj.effective_limit,
+            seed_override=refresh_seed,
+            tz_name=tz,
+            avoid_first_id=old_top_id,
+        )
         old_deck, watched_slots, carried = _sync_user_daily_deck(
             session_obj,
-            catalog_ids=catalog_ids,
+            catalog_ids=ranked_ids,
             effective_limit=session_obj.effective_limit,
         )
 
         new_carried = carried + len(watched_slots)
         remaining = max(0, session_obj.effective_limit - new_carried)
-        old_top_id = old_deck[0] if old_deck else ""
-
         watched_id_set = {str(x) for x in (session_obj.watched_clip_ids or [])}
-        unseen_ids = [cid for cid in catalog_ids if cid not in watched_id_set]
-        seen_ids = [cid for cid in catalog_ids if cid in watched_id_set]
-        random.shuffle(unseen_ids)
-        random.shuffle(seen_ids)
+        # Keep personalized ranking order while prioritizing unseen clips first
+        unseen_ranked = [cid for cid in ranked_ids if cid not in watched_id_set]
+        seen_ranked = [cid for cid in ranked_ids if cid in watched_id_set]
+        fresh_pool = unseen_ranked + seen_ranked
 
-        fresh_pool = unseen_ids + seen_ids
         if len(fresh_pool) > 1 and old_top_id and fresh_pool[0] == old_top_id:
             for swap_idx in range(1, len(fresh_pool)):
                 if fresh_pool[swap_idx] != old_top_id:

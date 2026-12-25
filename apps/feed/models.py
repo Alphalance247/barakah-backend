@@ -54,6 +54,29 @@ class DailyWatchSession(TimeStampedUUIDModel):
         return self.watched_count >= self.effective_limit
 
 
+class UserSearchSignal(TimeStampedUUIDModel):
+    """
+    Lightweight record of a user's recent Library searches & topic filter taps.
+    Feeds directly into the personalized Home Feed ranking engine (rolling 30-day window).
+    """
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="search_signals",
+    )
+    query = models.CharField(max_length=120, blank=True, default="", db_index=True)
+    topic_filter = models.CharField(max_length=40, blank=True, default="", db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["user", "-created_at"]),
+        ]
+        verbose_name = "User Search Signal"
+        verbose_name_plural = "User Search Signals"
+
+
 class HomeFeedReel(Clip):
     """
     Proxy model exposing the Home Feed vertical Reels directly inside the
