@@ -138,6 +138,19 @@ class UserProfileOutput(Schema):
     lectures: list[ProfileMediaCardSchema]
     saved_items: list[ProfileMediaCardSchema]
     submissions: list[ProfileMediaCardSchema]
+    lectures_has_more: bool = False
+    saved_has_more: bool = False
+    submissions_has_more: bool = False
+
+
+class ProfileMediaPageSchema(Schema):
+    tab: Literal["lectures", "saved", "submissions"]
+    items: list[ProfileMediaCardSchema] = []
+    offset: int = 0
+    limit: int = 5
+    total_count: int = 0
+    has_more: bool = False
+    next_offset: int | None = None
 
 
 class CreatorMediaItemSchema(Schema):
@@ -180,6 +193,9 @@ class PublicCreatorProfileOutput(Schema):
     is_following: bool = False
     alerts_on: bool = False
     items: list[CreatorMediaItemSchema] = []
+    total_filtered_count: int = 0
+    has_more: bool = False
+    next_offset: int | None = None
 
 
 class CreatorWatchResponseSchema(Schema):

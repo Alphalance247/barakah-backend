@@ -438,6 +438,79 @@ class AuthSecurityTests(TestCase):
         self.assertTrue(self.user.check_password(self.password))
         self.assertTrue(self.user.is_email_verified)
 
+    def test_profile_and_creator_endpoints_paginate_5_items_per_request(self):
+        from apps.content.models import Clip
+
+        for i in range(12):
+            Clip.objects.create(
+                creator=self.user,
+                title=f"Paginated Reminder {i + 1}",
+                caption=f"Caption {i + 1}",
+                video_url=f"https://cdn.example.com/clip_{i + 1}.mp4",
+                format=Clip.FormatChoices.REEL,
+                verification_status=Clip.VerificationStatus.APPROVED,
+                category_label="Quran",
+                filter_key="quran",
+                duration_seconds=30,
+            )
+
+        headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {create_access_token(self.user)}",
+            "HTTP_HOST": "localhost",
+        }
+
+        # Public creator profile returns 5 items per page with accurate totals
+        p1 = self.client.get(
+            f"/api/v1/profiles/creators/{self.user.username}?tab=reels&offset=0&limit=5",
+            **headers,
+        )
+        self.assertEqual(p1.status_code, 200)
+        d1 = p1.json()
+        self.assertEqual(d1["uploads_count"], 12)
+        self.assertEqual(d1["reels_count"], 12)
+        self.assertEqual(len(d1["items"]), 5)
+        self.assertTrue(d1["has_more"])
+        self.assertEqual(d1["next_offset"], 5)
+
+        p2 = self.client.get(
+            f"/api/v1/profiles/creators/{self.user.username}?tab=reels&offset=5&limit=5",
+            **headers,
+        )
+        self.assertEqual(p2.status_code, 200)
+        d2 = p2.json()
+        self.assertEqual(len(d2["items"]), 5)
+        self.assertTrue(d2["has_more"])
+        self.assertEqual(d2["next_offset"], 10)
+
+        p3 = self.client.get(
+            f"/api/v1/profiles/creators/{self.user.username}?tab=reels&offset=10&limit=5",
+            **headers,
+        )
+        self.assertEqual(p3.status_code, 200)
+        d3 = p3.json()
+        self.assertEqual(len(d3["items"]), 2)
+        self.assertFalse(d3["has_more"])
+        self.assertIsNone(d3["next_offset"])
+
+        # Authenticated /profiles/me returns initial 5 lectures and exact count
+        me_resp = self.client.get("/api/v1/profiles/me", **headers)
+        self.assertEqual(me_resp.status_code, 200)
+        me_data = me_resp.json()
+        self.assertEqual(me_data["uploads_count"], 12)
+        self.assertEqual(len(me_data["lectures"]), 5)
+        self.assertTrue(me_data["lectures_has_more"])
+
+        # /profiles/me/items paginates cleanly in chunks of 5
+        me_page2 = self.client.get(
+            "/api/v1/profiles/me/items?tab=lectures&offset=5&limit=5",
+            **headers,
+        )
+        self.assertEqual(me_page2.status_code, 200)
+        mp2 = me_page2.json()
+        self.assertEqual(len(mp2["items"]), 5)
+        self.assertTrue(mp2["has_more"])
+        self.assertEqual(mp2["next_offset"], 10)
+
 
 class BrevoEmailDeliveryTests(TestCase):
     def setUp(self):

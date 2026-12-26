@@ -66,6 +66,7 @@ from .schemas import (
     UpdateProfileInput,
     DeleteAccountInput,
     ProfileMediaCardSchema,
+    ProfileMediaPageSchema,
     UserProfileOutput,
     CreatorMediaItemSchema,
     PublicCreatorProfileOutput,
@@ -776,61 +777,83 @@ def _format_compact_views(views: int) -> str:
     return str(views)
 
 
-def _serialize_user_profile(user: User) -> UserProfileOutput:
-    from apps.feed.api import get_or_create_fajr_watch_session
+PROFILE_MEDIA_PAGE_SIZE = 5
 
-    watch_session = get_or_create_fajr_watch_session(user)
-    watched_today = int(watch_session.watched_count)
-    remaining_today = max(0, watch_session.effective_limit - watched_today)
+SUBMISSION_STATUSES = [
+    Clip.VerificationStatus.PROCESSING,
+    Clip.VerificationStatus.PENDING,
+    Clip.VerificationStatus.NEEDS_REVIEW,
+    Clip.VerificationStatus.AUTO_REJECTED,
+    Clip.VerificationStatus.DRAFT,
+    Clip.VerificationStatus.REJECTED,
+    Clip.VerificationStatus.HIDDEN_PENDING_REVIEW,
+    Clip.VerificationStatus.REMOVED,
+]
 
-    # 1. User's approved lectures / clips (strictly authored by this user; zero fake fallback items)
-    authored_approved = list(
-        Clip.objects.filter(
+
+def _serialize_my_profile_tab_page(
+    user: User,
+    tab: str,
+    *,
+    offset: int = 0,
+    limit: int = PROFILE_MEDIA_PAGE_SIZE,
+    request: HttpRequest | None = None,
+) -> ProfileMediaPageSchema:
+    clean_tab: Literal["lectures", "saved", "submissions"] = (
+        tab if tab in ("lectures", "saved", "submissions") else "lectures"
+    )
+    safe_offset = max(0, int(offset))
+    safe_limit = max(1, min(int(limit), 50))
+
+    if clean_tab == "lectures":
+        qs = Clip.objects.filter(
             creator=user,
             verification_status=Clip.VerificationStatus.APPROVED,
-        ).order_by("-created_at")[:24]
-    )
-
-    lectures_cards = [
-        ProfileMediaCardSchema(
-            id=str(c.id),
-            tab="lectures",
-            title=c.title or c.caption[:60],
-            image_url=c.resolved_poster_url,
-            video_url=resolve_cdn_video_url(c.resolved_video_url),
-            alt=f"{c.title} preview",
-            top_badge_label="Verified",
-            top_badge_variant="verified",
-            duration_or_queue_label=_format_duration_mmss(c.duration_seconds),
-            is_pending_card=False,
-            views_or_submitted_label=_format_compact_views(c.views_count),
-            topic_or_status_tag=(c.category_label or c.filter_key or "Tadabbur").split("•")[0].strip(),
-            is_draft_tag=False,
-        )
-        for c in authored_approved
-    ]
-
-    # 2. User's live Saved clips from SavedClip table (strictly what the user actually bookmarked)
-    saved_records = list(
-        SavedClip.objects.filter(user=user)
-        .select_related("clip")
-        .order_by("-created_at")[:50]
-    )
-    seen_saved_ids: set[str] = set()
-    saved_cards: list[ProfileMediaCardSchema] = []
-    for sc in saved_records:
-        cid = str(sc.clip_id)
-        if cid in seen_saved_ids:
-            continue
-        seen_saved_ids.add(cid)
-        c = sc.clip
-        saved_cards.append(
+        ).order_by("-created_at")
+        total_count = qs.count()
+        batch = list(qs[safe_offset : safe_offset + safe_limit])
+        cards = [
             ProfileMediaCardSchema(
-                id=cid,
+                id=str(c.id),
+                tab="lectures",
+                title=c.title or c.caption[:60],
+                image_url=resolve_cdn_poster_url(c.resolved_poster_url),
+                video_url=resolve_cdn_video_url(c.resolved_video_url, request=request),
+                alt=f"{c.title} preview",
+                top_badge_label="Verified",
+                top_badge_variant="verified",
+                duration_or_queue_label=_format_duration_mmss(c.duration_seconds),
+                is_pending_card=False,
+                views_or_submitted_label=_format_compact_views(c.views_count),
+                topic_or_status_tag=(c.category_label or c.filter_key or "Tadabbur").split("•")[0].strip(),
+                is_draft_tag=False,
+            )
+            for c in batch
+        ]
+    elif clean_tab == "saved":
+        # Distinct saved clips ordered by most recently bookmarked
+        saved_qs = (
+            SavedClip.objects.filter(user=user)
+            .select_related("clip")
+            .order_by("-created_at")
+        )
+        seen_ids: set[str] = set()
+        deduped_clips: list[Clip] = []
+        for sc in saved_qs:
+            cid = str(sc.clip_id)
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            deduped_clips.append(sc.clip)
+        total_count = len(deduped_clips)
+        batch = deduped_clips[safe_offset : safe_offset + safe_limit]
+        cards = [
+            ProfileMediaCardSchema(
+                id=str(c.id),
                 tab="saved",
                 title=c.title or c.caption[:60],
-                image_url=c.resolved_poster_url,
-                video_url=resolve_cdn_video_url(c.resolved_video_url),
+                image_url=resolve_cdn_poster_url(c.resolved_poster_url),
+                video_url=resolve_cdn_video_url(c.resolved_video_url, request=request),
                 alt=f"{c.title} saved preview",
                 top_badge_label="Verified",
                 top_badge_variant="verified",
@@ -840,78 +863,100 @@ def _serialize_user_profile(user: User) -> UserProfileOutput:
                 topic_or_status_tag=(c.category_label or c.filter_key or "Saved").split("•")[0].strip(),
                 is_draft_tag=False,
             )
-        )
-
-    # 3. User's real Submissions (all non-approved verification statuses for Profile -> My Submissions)
-    pending_clips = list(
-        Clip.objects.filter(
+            for c in batch
+        ]
+    else:
+        qs = Clip.objects.filter(
             creator=user,
-            verification_status__in=[
-                Clip.VerificationStatus.PROCESSING,
-                Clip.VerificationStatus.PENDING,
-                Clip.VerificationStatus.NEEDS_REVIEW,
-                Clip.VerificationStatus.AUTO_REJECTED,
-                Clip.VerificationStatus.DRAFT,
-                Clip.VerificationStatus.REJECTED,
-                Clip.VerificationStatus.HIDDEN_PENDING_REVIEW,
-                Clip.VerificationStatus.REMOVED,
-            ],
-        ).order_by("-created_at")[:30]
-    )
-    status_chip_map = {
-        Clip.VerificationStatus.PROCESSING: "Checking",
-        Clip.VerificationStatus.PENDING: "Under review",
-        Clip.VerificationStatus.NEEDS_REVIEW: "Under review",
-        Clip.VerificationStatus.AUTO_REJECTED: "Possible problem",
-        Clip.VerificationStatus.REJECTED: "Not approved",
-        Clip.VerificationStatus.HIDDEN_PENDING_REVIEW: "Under review",
-        Clip.VerificationStatus.REMOVED: "Removed",
-        Clip.VerificationStatus.DRAFT: "Needs attention",
-    }
-    submission_cards: list[ProfileMediaCardSchema] = [
-        ProfileMediaCardSchema(
-            id=str(pc.id),
-            tab="submissions",
-            title=pc.title or pc.caption[:60],
-            image_url=pc.resolved_poster_url,
-            video_url=resolve_cdn_video_url(pc.resolved_video_url),
-            alt=pc.title,
-            top_badge_label=status_chip_map.get(
-                pc.verification_status, pc.verification_status.title()
-            ),
-            top_badge_variant="admonition",
-            duration_or_queue_label=status_chip_map.get(
-                pc.verification_status, pc.verification_status.title()
-            ),
-            is_pending_card=True,
-            views_or_submitted_label=(
-                "Checking your upload…"
-                if pc.verification_status == Clip.VerificationStatus.PROCESSING
-                else (
-                    "Team checking (not final)"
-                    if pc.verification_status == Clip.VerificationStatus.AUTO_REJECTED
+            verification_status__in=SUBMISSION_STATUSES,
+        ).order_by("-created_at")
+        total_count = qs.count()
+        batch = list(qs[safe_offset : safe_offset + safe_limit])
+        status_chip_map = {
+            Clip.VerificationStatus.PROCESSING: "Checking",
+            Clip.VerificationStatus.PENDING: "Under review",
+            Clip.VerificationStatus.NEEDS_REVIEW: "Under review",
+            Clip.VerificationStatus.AUTO_REJECTED: "Possible problem",
+            Clip.VerificationStatus.REJECTED: "Not approved",
+            Clip.VerificationStatus.HIDDEN_PENDING_REVIEW: "Under review",
+            Clip.VerificationStatus.REMOVED: "Removed",
+            Clip.VerificationStatus.DRAFT: "Needs attention",
+        }
+        cards = [
+            ProfileMediaCardSchema(
+                id=str(pc.id),
+                tab="submissions",
+                title=pc.title or pc.caption[:60],
+                image_url=resolve_cdn_poster_url(pc.resolved_poster_url),
+                video_url=resolve_cdn_video_url(pc.resolved_video_url, request=request),
+                alt=pc.title,
+                top_badge_label=status_chip_map.get(
+                    pc.verification_status, pc.verification_status.title()
+                ),
+                top_badge_variant="admonition",
+                duration_or_queue_label=status_chip_map.get(
+                    pc.verification_status, pc.verification_status.title()
+                ),
+                is_pending_card=True,
+                views_or_submitted_label=(
+                    "Checking your upload…"
+                    if pc.verification_status == Clip.VerificationStatus.PROCESSING
                     else (
-                        "Tap to see reason & fix"
-                        if pc.verification_status in (Clip.VerificationStatus.REJECTED, Clip.VerificationStatus.REMOVED)
-                        else "Under review"
+                        "Team checking (not final)"
+                        if pc.verification_status == Clip.VerificationStatus.AUTO_REJECTED
+                        else (
+                            "Tap to see reason & fix"
+                            if pc.verification_status in (Clip.VerificationStatus.REJECTED, Clip.VerificationStatus.REMOVED)
+                            else "Under review"
+                        )
                     )
-                )
-            ),
-            topic_or_status_tag=status_chip_map.get(
-                pc.verification_status, pc.verification_status.title()
-            ),
-            is_draft_tag=True,
-            verification_status=pc.verification_status,
-            rejection_code=pc.rejection_code or "",
-            rejection_final=bool(pc.rejection_final),
-        )
-        for pc in pending_clips
-    ]
+                ),
+                topic_or_status_tag=status_chip_map.get(
+                    pc.verification_status, pc.verification_status.title()
+                ),
+                is_draft_tag=True,
+                verification_status=pc.verification_status,
+                rejection_code=pc.rejection_code or "",
+                rejection_final=bool(pc.rejection_final),
+            )
+            for pc in batch
+        ]
+
+    next_offset = safe_offset + len(cards)
+    has_more = next_offset < total_count
+    return ProfileMediaPageSchema(
+        tab=clean_tab,
+        items=cards,
+        offset=safe_offset,
+        limit=safe_limit,
+        total_count=total_count,
+        has_more=has_more,
+        next_offset=next_offset if has_more else None,
+    )
+
+
+def _serialize_user_profile(
+    user: User,
+    request: HttpRequest | None = None,
+) -> UserProfileOutput:
+    from apps.feed.api import get_or_create_fajr_watch_session
+
+    watch_session = get_or_create_fajr_watch_session(user)
+    watched_today = int(watch_session.watched_count)
+    remaining_today = max(0, watch_session.effective_limit - watched_today)
+
+    lectures_page = _serialize_my_profile_tab_page(
+        user, "lectures", offset=0, limit=PROFILE_MEDIA_PAGE_SIZE, request=request
+    )
+    saved_page = _serialize_my_profile_tab_page(
+        user, "saved", offset=0, limit=PROFILE_MEDIA_PAGE_SIZE, request=request
+    )
+    submissions_page = _serialize_my_profile_tab_page(
+        user, "submissions", offset=0, limit=PROFILE_MEDIA_PAGE_SIZE, request=request
+    )
 
     live_followers_count = CreatorFollow.objects.filter(creator=user).count()
     live_following_count = CreatorFollow.objects.filter(follower=user).count()
-    effective_following = live_following_count
-    effective_uploads = len(lectures_cards)
 
     return UserProfileOutput(
         id=str(user.id),
@@ -936,22 +981,40 @@ def _serialize_user_profile(user: User) -> UserProfileOutput:
         watched_today=watched_today,
         remaining_today=remaining_today,
         followers_count=live_followers_count,
-        following_count=effective_following,
-        uploads_count=effective_uploads,
-        saved_count=len(saved_cards),
-        submissions_count=len(submission_cards),
-        lectures=lectures_cards,
-        saved_items=saved_cards,
-        submissions=submission_cards,
+        following_count=live_following_count,
+        uploads_count=lectures_page.total_count,
+        saved_count=saved_page.total_count,
+        submissions_count=submissions_page.total_count,
+        lectures=lectures_page.items,
+        saved_items=saved_page.items,
+        submissions=submissions_page.items,
+        lectures_has_more=lectures_page.has_more,
+        saved_has_more=saved_page.has_more,
+        submissions_has_more=submissions_page.has_more,
     )
 
 
 @profiles_router.get("/me", response=UserProfileOutput)
 @rate_limit("profile_me_read", limit=60, window_seconds=60)
-def get_my_profile(request):
-    """Protected Endpoint: Returns the current authenticated user's profile, stats, and media tabs."""
+def get_my_profile(request: HttpRequest):
+    """Protected Endpoint: Returns the current authenticated user's profile, stats, and initial 5 items per tab."""
     user = require_authenticated_user(request)
-    return _serialize_user_profile(user)
+    return _serialize_user_profile(user, request=request)
+
+
+@profiles_router.get("/me/items", response=ProfileMediaPageSchema)
+@rate_limit("profile_me_items_read", limit=120, window_seconds=60)
+def get_my_profile_items(
+    request: HttpRequest,
+    tab: str = "lectures",
+    offset: int = 0,
+    limit: int = PROFILE_MEDIA_PAGE_SIZE,
+):
+    """Protected Paginated Endpoint: Fetches 5 items at a time for `/profile` infinite scroll."""
+    user = require_authenticated_user(request)
+    return _serialize_my_profile_tab_page(
+        user, tab, offset=offset, limit=limit, request=request
+    )
 
 
 @profiles_router.patch("/me/watch-limit", response=UserProfileOutput)
@@ -1319,12 +1382,19 @@ def _extract_speaker_citation(clip: Clip, uploader_name: str) -> str:
 
 
 @profiles_router.get("/creators/{username}", response=PublicCreatorProfileOutput)
-@rate_limit("creator_profile_read", limit=90, window_seconds=60)
-def get_public_creator_profile(request: HttpRequest, username: str):
+@rate_limit("creator_profile_read", limit=120, window_seconds=60)
+def get_public_creator_profile(
+    request: HttpRequest,
+    username: str,
+    tab: str = "all",
+    topic: str = "",
+    offset: int = 0,
+    limit: int = PROFILE_MEDIA_PAGE_SIZE,
+):
     """
     Returns a real onboarded user's public Creator Profile (`/creator/{username}`),
-    backed 100% by their `User` record, live `CreatorFollow` stats (`Uploads`, `Followers`, `Following`),
-    and real approved `Clip` uploads (`Lectures`, `Reels`, `Posts`). Zero fabricated scholar profiles.
+    backed 100% by their `User` record, live `CreatorFollow` stats, and paginated
+    approved `Clip` uploads (default 5 per request for instant loading + infinite scroll).
     """
     clean_username = username.strip().lstrip("@").lower()
     creator = User.objects.filter(username__iexact=clean_username).first()
@@ -1350,38 +1420,76 @@ def get_public_creator_profile(request: HttpRequest, username: str):
     live_followers = CreatorFollow.objects.filter(creator=creator).count()
     live_following = CreatorFollow.objects.filter(follower=creator).count()
 
-    approved_clips = list(
-        Clip.objects.filter(
-            creator=creator,
-            verification_status=Clip.VerificationStatus.APPROVED,
-        ).order_by("-created_at")
-    )
+    base_qs = Clip.objects.filter(
+        creator=creator,
+        verification_status=Clip.VerificationStatus.APPROVED,
+    ).order_by("-created_at")
 
+    # Compute exact counts and available topic chips via a single lightweight column query
     lectures_count = 0
     reels_count = 0
     posts_count = 0
     topics_seen: list[str] = []
-    media_items: list[CreatorMediaItemSchema] = []
-
-    for clip in approved_clips:
-        if clip.format == Clip.FormatChoices.LECTURE_URL:
-            fmt_tab: Literal["lectures", "reels", "posts"] = "lectures"
+    meta_rows = list(base_qs.values_list("format", "category_label", "filter_key"))
+    for fmt, cat_label, fkey in meta_rows:
+        if fmt == Clip.FormatChoices.LECTURE_URL:
             lectures_count += 1
-        elif clip.format == Clip.FormatChoices.POST:
-            fmt_tab = "posts"
+        elif fmt == Clip.FormatChoices.POST:
             posts_count += 1
         else:
-            fmt_tab = "reels"
             reels_count += 1
+        topic_tag = (cat_label or fkey or "Reflection").split("•")[0].strip()
+        if topic_tag and topic_tag not in topics_seen:
+            topics_seen.append(topic_tag)
+
+    uploads_count = len(meta_rows)
+
+    # Apply requested format tab and topic filters before slicing 5 items
+    clean_tab = (tab or "all").strip().lower()
+    clean_topic = (topic or "").strip()
+    filtered_qs = base_qs
+    if clean_tab == "lectures":
+        filtered_qs = filtered_qs.filter(format=Clip.FormatChoices.LECTURE_URL)
+    elif clean_tab == "reels":
+        filtered_qs = filtered_qs.exclude(
+            format__in=[Clip.FormatChoices.LECTURE_URL, Clip.FormatChoices.POST]
+        )
+    elif clean_tab == "posts":
+        filtered_qs = filtered_qs.filter(format=Clip.FormatChoices.POST)
+
+    safe_offset = max(0, int(offset))
+    safe_limit = max(1, min(int(limit), 50))
+
+    if clean_topic and clean_topic.lower() not in ("all", "all topics"):
+        matching_clips = [
+            c
+            for c in filtered_qs
+            if (c.category_label or c.filter_key or "Reflection")
+            .split("•")[0]
+            .strip()
+            .lower()
+            == clean_topic.lower()
+        ]
+        total_filtered_count = len(matching_clips)
+        page_clips = matching_clips[safe_offset : safe_offset + safe_limit]
+    else:
+        total_filtered_count = filtered_qs.count()
+        page_clips = list(filtered_qs[safe_offset : safe_offset + safe_limit])
+
+    media_items: list[CreatorMediaItemSchema] = []
+    for clip in page_clips:
+        if clip.format == Clip.FormatChoices.LECTURE_URL:
+            fmt_tab: Literal["lectures", "reels", "posts"] = "lectures"
+        elif clip.format == Clip.FormatChoices.POST:
+            fmt_tab = "posts"
+        else:
+            fmt_tab = "reels"
 
         topic_tag = (
             (clip.category_label or clip.filter_key or "Reflection")
             .split("•")[0]
             .strip()
         )
-        if topic_tag and topic_tag not in topics_seen:
-            topics_seen.append(topic_tag)
-
         media_items.append(
             CreatorMediaItemSchema(
                 id=str(clip.id),
@@ -1400,6 +1508,9 @@ def get_public_creator_profile(request: HttpRequest, username: str):
                 created_at_iso=clip.created_at.isoformat(),
             )
         )
+
+    next_offset = safe_offset + len(media_items)
+    has_more = next_offset < total_filtered_count
 
     raw_badge = (creator.badge_title or "").strip()
     if not raw_badge or "scholar" in raw_badge.lower():
@@ -1420,7 +1531,7 @@ def get_public_creator_profile(request: HttpRequest, username: str):
         institution=(creator.institution or "").strip(),
         avatar=_clean_avatar_url(creator.avatar_url),
         bio=(creator.bio or "").strip(),
-        uploads_count=len(approved_clips),
+        uploads_count=uploads_count,
         followers=_format_compact_views(live_followers),
         followers_count=live_followers,
         following=_format_compact_views(live_following),
@@ -1432,6 +1543,9 @@ def get_public_creator_profile(request: HttpRequest, username: str):
         is_following=is_following,
         alerts_on=alerts_on,
         items=media_items,
+        total_filtered_count=total_filtered_count,
+        has_more=has_more,
+        next_offset=next_offset if has_more else None,
     )
 
 
