@@ -12,6 +12,7 @@ from .models import User
 
 JWT_ALGORITHM = "HS256"
 DEFAULT_JWT_EXPIRY_HOURS = 72
+WS_TICKET_EXPIRY_SECONDS = 60
 
 
 def get_jwt_expiry_seconds() -> int:
@@ -35,6 +36,23 @@ def create_access_token(user: User) -> str:
     return jwt.encode(payload, settings.SECRET_KEY, algorithm=JWT_ALGORITHM)
 
 
+def create_ws_ticket(user: User) -> str:
+    """
+    Generates a short-lived (60s) WebSocket-only handshake ticket bound to `token_version`.
+    Used for cross-site WSS connections (e.g. Vercel -> Railway) without exposing the
+    HttpOnly session JWT to JavaScript. Rejected by all REST endpoints.
+    """
+    now = datetime.now(tz=timezone.utc)
+    payload = {
+        "sub": str(user.id),
+        "purpose": "ws",
+        "tv": int(getattr(user, "token_version", 1) or 1),
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(seconds=WS_TICKET_EXPIRY_SECONDS)).timestamp()),
+    }
+    return jwt.encode(payload, settings.SECRET_KEY, algorithm=JWT_ALGORITHM)
+
+
 def decode_user_from_token(token: str) -> User | None:
     """Decodes a single JWT candidate, verifies `token_version`, and returns the active User."""
     if not token or token.count(".") != 2:
@@ -42,6 +60,10 @@ def decode_user_from_token(token: str) -> User | None:
     try:
         decoded = jwt.decode(token, settings.SECRET_KEY, algorithms=[JWT_ALGORITHM])
     except (jwt.PyJWTError, ValueError):
+        return None
+
+    # Never accept a WebSocket-only ticket as a REST API access token
+    if decoded.get("purpose") == "ws":
         return None
 
     user_id = decoded.get("sub")
@@ -53,6 +75,36 @@ def decode_user_from_token(token: str) -> User | None:
         return None
 
     # Enforce instant revocation on logout & password reset
+    token_ver = decoded.get("tv")
+    current_ver = int(getattr(user, "token_version", 1) or 1)
+    if token_ver is None or int(token_ver) != current_ver:
+        return None
+
+    return user
+
+
+def decode_user_from_ws_ticket(ticket: str) -> User | None:
+    """Decodes a short-lived WebSocket handshake ticket and returns the verified active User."""
+    if not ticket or ticket.count(".") != 2:
+        return None
+    try:
+        decoded = jwt.decode(ticket, settings.SECRET_KEY, algorithms=[JWT_ALGORITHM])
+    except (jwt.PyJWTError, ValueError):
+        return None
+
+    if decoded.get("purpose") != "ws":
+        return None
+
+    user_id = decoded.get("sub")
+    if not user_id:
+        return None
+
+    user = User.objects.filter(
+        id=user_id, is_active=True, is_email_verified=True
+    ).first()
+    if not user:
+        return None
+
     token_ver = decoded.get("tv")
     current_ver = int(getattr(user, "token_version", 1) or 1)
     if token_ver is None or int(token_ver) != current_ver:

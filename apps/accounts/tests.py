@@ -511,6 +511,31 @@ class AuthSecurityTests(TestCase):
         self.assertTrue(mp2["has_more"])
         self.assertEqual(mp2["next_offset"], 10)
 
+    def test_ws_ticket_authenticates_websocket_but_cannot_access_rest_api(self):
+        from apps.accounts.auth import decode_user_from_ws_ticket
+
+        headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {create_access_token(self.user)}",
+            "HTTP_HOST": "localhost",
+        }
+        resp = self.client.post("/api/v1/auth/ws-ticket", **headers)
+        self.assertEqual(resp.status_code, 200)
+        ticket = resp.json()["ticket"]
+        self.assertTrue(ticket)
+
+        # Valid for WebSocket handshake
+        ws_user = decode_user_from_ws_ticket(ticket)
+        self.assertIsNotNone(ws_user)
+        self.assertEqual(ws_user.id, self.user.id)
+
+        # Rejected if replayed against a normal REST endpoint
+        rest_resp = self.client.get(
+            "/api/v1/profiles/me",
+            HTTP_AUTHORIZATION=f"Bearer {ticket}",
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(rest_resp.status_code, 401)
+
 
 class BrevoEmailDeliveryTests(TestCase):
     def setUp(self):

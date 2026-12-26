@@ -941,29 +941,34 @@ def refresh_daily_feed(
             "refresh_seed": refresh_seed,
         }
 
-    with transaction.atomic():
-        cycle_date, _ = compute_current_fajr_cycle(tz)
-        session_obj = get_or_create_fajr_watch_session(user, tz_name=tz, for_update=True)
-        base_refresh_qs = (
-            Clip.objects.filter(
-                verification_status=Clip.VerificationStatus.APPROVED,
-                format=Clip.FormatChoices.REEL,
-            )
-            .exclude(video_url="")
-            .order_by("-created_at")
+    cycle_date, _ = compute_current_fajr_cycle(tz)
+    # Read and rank outside the write transaction so DB locks are held for milliseconds only
+    preview_session = get_or_create_fajr_watch_session(user, tz_name=tz, for_update=False)
+    old_top_id = (
+        str(preview_session.session_deck_ids[0])
+        if preview_session.session_deck_ids
+        else ""
+    )
+    base_refresh_qs = (
+        Clip.objects.filter(
+            verification_status=Clip.VerificationStatus.APPROVED,
+            format=Clip.FormatChoices.REEL,
         )
-        old_deck = [str(cid) for cid in (session_obj.session_deck_ids or [])]
-        old_top_id = old_deck[0] if old_deck else ""
+        .exclude(video_url="")
+        .order_by("-created_at")
+    )
+    ranked_ids = _get_ranked_catalog_ids(
+        base_refresh_qs,
+        user=user,
+        cycle_date=cycle_date,
+        effective_limit=preview_session.effective_limit,
+        seed_override=refresh_seed,
+        tz_name=tz,
+        avoid_first_id=old_top_id,
+    )
 
-        ranked_ids = _get_ranked_catalog_ids(
-            base_refresh_qs,
-            user=user,
-            cycle_date=cycle_date,
-            effective_limit=session_obj.effective_limit,
-            seed_override=refresh_seed,
-            tz_name=tz,
-            avoid_first_id=old_top_id,
-        )
+    with transaction.atomic():
+        session_obj = get_or_create_fajr_watch_session(user, tz_name=tz, for_update=True)
         old_deck, watched_slots, carried = _sync_user_daily_deck(
             session_obj,
             catalog_ids=ranked_ids,

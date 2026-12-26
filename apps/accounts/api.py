@@ -39,7 +39,9 @@ from apps.interactions.models import (
     SavedClip,
 )
 from .auth import (
+    WS_TICKET_EXPIRY_SECONDS,
     create_access_token,
+    create_ws_ticket,
     get_jwt_expiry_seconds,
     get_optional_user,
     require_authenticated_user,
@@ -598,6 +600,21 @@ def get_active_session(request):
     return {
         "authenticated": True,
         "user": _build_auth_payload(user),
+    }
+
+
+@auth_router.post("/ws-ticket")
+@rate_limit("auth_ws_ticket", limit=60, window_seconds=60)
+def issue_websocket_ticket(request):
+    """
+    Issues a short-lived (60s) WebSocket-only handshake ticket for authenticated,
+    verified users so cross-site WSS connections (e.g. Vercel -> Railway) work
+    even when browsers block third-party cookies on WebSocket upgrades.
+    """
+    user = require_authenticated_user(request)
+    return {
+        "ticket": create_ws_ticket(user),
+        "expires_in": WS_TICKET_EXPIRY_SECONDS,
     }
 
 
