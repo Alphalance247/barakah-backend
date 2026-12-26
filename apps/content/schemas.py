@@ -74,6 +74,10 @@ class LibraryResponseSchema(Schema):
     curated_and_verified: bool = True
     popular_clips: list[LibraryPopularClipSchema]
     explore_clips: list[LibraryExploreClipSchema]
+    has_more: bool = False
+    next_offset: int | None = None
+    browse_cap: int = 30
+    capped_for_mindful_browse: bool = False
 
 
 class PopularThisWeekClipSchema(Schema):
@@ -103,6 +107,8 @@ class PopularThisWeekResponseSchema(Schema):
     period_label: str = "Past 7 Days"
     verified_authentic: bool = True
     clips: list[PopularThisWeekClipSchema]
+    has_more: bool = False
+    next_offset: int | None = None
 
 
 class LibraryWatchResponseSchema(Schema):

@@ -460,3 +460,129 @@ class FeedRankingTests(TestCase):
         unseen_set = {str(c.id) for c in self.clips[15:]}
         # Every single clip in top 10 should come from the 10 unseen clips!
         self.assertEqual(set(top_10_ids), unseen_set)
+
+
+class LibraryPaginationAndMindfulCapTests(TestCase):
+    """Verifies 6-by-6 Library pagination, mindful 30-clip browse cap, search/topic 60-clip cap, and refresh rotation."""
+
+    def setUp(self):
+        cache.clear()
+        self.creator = User.objects.create_user(
+            username="libcreator",
+            email="libcreator@example.com",
+            password="StrongPassword!123",
+            full_name="Library Creator",
+            is_verified_creator=True,
+            is_email_verified=True,
+        )
+        self.clips = []
+        for idx in range(36):
+            clip = Clip.objects.create(
+                creator=self.creator,
+                title=f"Mindful Reflection {idx:02d}",
+                caption=f"Short beneficial reminder number {idx:02d} on quran",
+                video_url=f"https://cdn.example.com/lib_{idx:02d}.mp4",
+                poster_url=f"https://cdn.example.com/lib_{idx:02d}.jpg",
+                scholar_name="Library Creator",
+                category_label="Quran",
+                filter_key="quran",
+                topic_tags=["quran"],
+                duration_seconds=45,
+                verification_status=Clip.VerificationStatus.APPROVED,
+                is_popular_this_week=(idx < 10),
+                saves_count=100 - idx,
+                views_count=500 - idx,
+            )
+            self.clips.append(clip)
+
+    def test_library_paginates_six_by_six_and_caps_unfiltered_browse_at_30(self):
+        page1 = self.client.get("/api/v1/library/")
+        self.assertEqual(page1.status_code, 200)
+        d1 = page1.json()
+        self.assertEqual(len(d1["explore_clips"]), 6)
+        self.assertEqual(len(d1["popular_clips"]), 6)
+        self.assertEqual(d1["total_explore_count"], 36)
+        self.assertEqual(d1["browse_cap"], 30)
+        self.assertTrue(d1["has_more"])
+        self.assertEqual(d1["next_offset"], 6)
+        self.assertFalse(d1["capped_for_mindful_browse"])
+
+        page2 = self.client.get("/api/v1/library/?limit=6&offset=6")
+        self.assertEqual(page2.status_code, 200)
+        d2 = page2.json()
+        self.assertEqual(len(d2["explore_clips"]), 6)
+        # Popular row is skipped on subsequent pages to keep scrolling fast
+        self.assertEqual(d2["popular_clips"], [])
+        self.assertTrue(d2["has_more"])
+        self.assertEqual(d2["next_offset"], 12)
+        self.assertTrue(
+            {c["id"] for c in d1["explore_clips"]}.isdisjoint(
+                {c["id"] for c in d2["explore_clips"]}
+            )
+        )
+
+        # Page 5 (offset 24..30) hits the 30-clip unfiltered mindful browse cap
+        page5 = self.client.get("/api/v1/library/?limit=6&offset=24")
+        self.assertEqual(page5.status_code, 200)
+        d5 = page5.json()
+        self.assertEqual(len(d5["explore_clips"]), 6)
+        self.assertFalse(d5["has_more"])
+        self.assertIsNone(d5["next_offset"])
+        self.assertTrue(d5["capped_for_mindful_browse"])
+
+        # Beyond the cap returns an empty slice
+        page6 = self.client.get("/api/v1/library/?limit=6&offset=30")
+        self.assertEqual(page6.status_code, 200)
+        d6 = page6.json()
+        self.assertEqual(d6["explore_clips"], [])
+        self.assertFalse(d6["has_more"])
+        self.assertTrue(d6["capped_for_mindful_browse"])
+
+    def test_targeted_search_or_topic_raises_cap_to_60_and_refresh_seed_rotates(self):
+        # Filtering by topic raises browse_cap to 60 so all 36 clips can be reached
+        topic_page6 = self.client.get("/api/v1/library/?topic=quran&limit=6&offset=30")
+        self.assertEqual(topic_page6.status_code, 200)
+        dt = topic_page6.json()
+        self.assertEqual(dt["browse_cap"], 60)
+        self.assertEqual(len(dt["explore_clips"]), 6)
+        self.assertFalse(dt["has_more"])
+        self.assertFalse(dt["capped_for_mindful_browse"])
+
+        # Refresh seed deterministically rotates the curated browse window
+        seed_a_1 = [
+            c["id"]
+            for c in self.client.get("/api/v1/library/?limit=6&offset=0&refresh_seed=101").json()[
+                "explore_clips"
+            ]
+        ]
+        seed_a_2 = [
+            c["id"]
+            for c in self.client.get("/api/v1/library/?limit=6&offset=0&refresh_seed=101").json()[
+                "explore_clips"
+            ]
+        ]
+        seed_b = [
+            c["id"]
+            for c in self.client.get("/api/v1/library/?limit=6&offset=0&refresh_seed=202").json()[
+                "explore_clips"
+            ]
+        ]
+        self.assertEqual(seed_a_1, seed_a_2)
+        self.assertNotEqual(seed_a_1, seed_b)
+
+    def test_popular_this_week_paginates_six_by_six(self):
+        pop1 = self.client.get("/api/v1/library/popular")
+        self.assertEqual(pop1.status_code, 200)
+        p1 = pop1.json()
+        self.assertEqual(len(p1["clips"]), 6)
+        self.assertEqual(p1["total_count"], 10)
+        self.assertTrue(p1["has_more"])
+        self.assertEqual(p1["next_offset"], 6)
+
+        pop2 = self.client.get("/api/v1/library/popular?limit=6&offset=6")
+        self.assertEqual(pop2.status_code, 200)
+        p2 = pop2.json()
+        self.assertEqual(len(p2["clips"]), 4)
+        self.assertFalse(p2["has_more"])
+        self.assertIsNone(p2["next_offset"])
+

@@ -507,6 +507,12 @@ def submit_clip_appeal(request: HttpRequest, clip_id: str, payload: AppealInput)
     }
 
 
+LIBRARY_PAGE_SIZE = 6
+LIBRARY_POPULAR_ROW_LIMIT = 6
+LIBRARY_BROWSE_CAP = 30  # Mindful cap (5 pages of 6) when casually browsing unfiltered
+LIBRARY_SEARCH_CAP = 60  # Deeper cap (10 pages of 6) when searching or filtering by topic
+
+
 @library_router.get("", response=LibraryResponseSchema)
 @library_router.get("/", response=LibraryResponseSchema)
 @rate_limit("library_read", limit=120, window_seconds=60)
@@ -515,21 +521,32 @@ def list_library_content(
     q: str = "",
     topic: str = "all",
     sort_by: str = "recent",
-    limit: int = 30,
+    limit: int = LIBRARY_PAGE_SIZE,
     offset: int = 0,
+    refresh_seed: int | None = None,
 ):
     """
-    Returns curated 'Popular this week' clips and paginated 'Explore Clips' short reels grid
-    from the database with real-time search, topic filtering, and sort orders.
+    Returns curated 'Popular this week' clips (on page 0) and 6-by-6 paginated
+    'Explore Clips' bounded by a mindful browse cap (30 clips unfiltered; 60 clips
+    when searching or filtering by a specific topic) so the Library stays fast
+    and never degrades into an endless 10,000-clip doomscroll.
     """
-    safe_limit = max(1, min(int(limit), 60))
+    import hashlib
+
+    safe_limit = max(1, min(int(limit), 30))
     safe_offset = max(0, int(offset))
+    clean_q = q.strip()
+    clean_topic = (topic or "all").strip().lower()
+    is_targeted_lookup = bool(clean_q) or clean_topic != "all"
+    browse_cap = LIBRARY_SEARCH_CAP if is_targeted_lookup else LIBRARY_BROWSE_CAP
+
     user = get_optional_user(request)
     saved_clip_ids: set[str] = set()
     if user:
-        from apps.feed.ranking import record_user_search_signal
+        if safe_offset == 0:
+            from apps.feed.ranking import record_user_search_signal
 
-        record_user_search_signal(user, query=q, topic_filter=topic)
+            record_user_search_signal(user, query=clean_q, topic_filter=clean_topic)
         saved_clip_ids = {
             str(cid)
             for cid in SavedClip.objects.filter(user=user).values_list(
@@ -541,25 +558,48 @@ def list_library_content(
         verification_status=Clip.VerificationStatus.APPROVED
     ).select_related("creator")
 
-    # 1. Popular This Week query (bounded)
-    popular_base = _apply_library_filters_and_sort(
-        base_approved.filter(is_popular_this_week=True),
-        q=q,
-        filter_key=topic,
-        sort_by=sort_by if sort_by != "recent" else "popular",
-    )
-    total_popular_count = popular_base.count()
-    popular_qs = popular_base[:20]
+    # 1. Popular This Week row (only queried on offset == 0 to keep subsequent 6-by-6 pages instant)
+    if safe_offset == 0:
+        popular_base = _apply_library_filters_and_sort(
+            base_approved.filter(is_popular_this_week=True),
+            q=clean_q,
+            filter_key=clean_topic,
+            sort_by=sort_by if sort_by != "recent" else "popular",
+        )
+        total_popular_count = popular_base.count()
+        popular_qs = list(popular_base[:LIBRARY_POPULAR_ROW_LIMIT])
+    else:
+        total_popular_count = 0
+        popular_qs = []
 
-    # 2. Explore Short Clips query (paginated)
+    # 2. Explore Short Clips query (6-by-6 paginated within the mindful browse window)
     explore_base = _apply_library_filters_and_sort(
         base_approved,
-        q=q,
-        filter_key=topic,
+        q=clean_q,
+        filter_key=clean_topic,
         sort_by=sort_by,
     )
     total_explore_count = explore_base.count()
-    explore_qs = explore_base[safe_offset : safe_offset + safe_limit]
+    window_total = min(total_explore_count, browse_cap)
+
+    if safe_offset >= window_total:
+        explore_qs = []
+    elif refresh_seed is not None and not clean_q:
+        # Deterministic rotation when user asks to refresh for a fresh set of curated clips
+        pool_ids = list(
+            explore_base.values_list("id", flat=True)[: max(browse_cap * 4, 120)]
+        )
+        pool_ids.sort(
+            key=lambda cid: hashlib.sha256(
+                f"lib:{refresh_seed}:{cid}".encode("utf-8")
+            ).hexdigest()
+        )
+        page_ids = pool_ids[safe_offset : min(safe_offset + safe_limit, window_total)]
+        clips_by_id = {c.id: c for c in base_approved.filter(id__in=page_ids)}
+        explore_qs = [clips_by_id[cid] for cid in page_ids if cid in clips_by_id]
+    else:
+        slice_end = min(safe_offset + safe_limit, window_total)
+        explore_qs = list(explore_base[safe_offset:slice_end])
 
     popular_items = [
         LibraryPopularClipSchema(
@@ -614,15 +654,23 @@ def list_library_content(
         for c in explore_qs
     ]
 
+    next_offset = safe_offset + len(explore_items)
+    has_more = next_offset < window_total and len(explore_items) > 0
+    capped_for_mindful_browse = (not has_more) and (total_explore_count > window_total)
+
     return LibraryResponseSchema(
-        query=q,
-        active_filter=topic,
+        query=clean_q,
+        active_filter=clean_topic,
         sort_by=sort_by,
         total_popular_count=total_popular_count,
         total_explore_count=total_explore_count,
         curated_and_verified=True,
         popular_clips=popular_items,
         explore_clips=explore_items,
+        has_more=has_more,
+        next_offset=next_offset if has_more else None,
+        browse_cap=browse_cap,
+        capped_for_mindful_browse=capped_for_mindful_browse,
     )
 
 
@@ -717,18 +765,23 @@ def list_popular_this_week(
     category: str = "all",
     sort_by: str = "most_saved",
     q: str = "",
+    limit: int = LIBRARY_PAGE_SIZE,
+    offset: int = 0,
 ):
     """
     Returns the dedicated 'Popular This Week' 2-column catalog screen (/library/popular),
-    supporting category filters ('all', 'adhkar', 'tafsir', 'family', 'heart') and
-    sort toggle ('most_saved', 'latest').
+    paginated 6-by-6 (capped at 30 curated popular clips) with category filters and sort toggle.
     """
+    safe_limit = max(1, min(int(limit), 30))
+    safe_offset = max(0, int(offset))
+
     user = get_optional_user(request)
     saved_clip_ids: set[str] = set()
     if user:
-        from apps.feed.ranking import record_user_search_signal
+        if safe_offset == 0:
+            from apps.feed.ranking import record_user_search_signal
 
-        record_user_search_signal(user, query=q, topic_filter=category)
+            record_user_search_signal(user, query=q, topic_filter=category)
         saved_clip_ids = {
             str(cid)
             for cid in SavedClip.objects.filter(user=user).values_list(
@@ -757,20 +810,25 @@ def list_popular_this_week(
         clean_sort = "most_saved"
         qs = qs.order_by("-saves_count", "-views_count")
 
-    all_popular = list(qs)
+    all_popular = list(qs[: LIBRARY_BROWSE_CAP * 2])
     top_saved_clip_id: str | None = None
     if all_popular:
         most_saved_clip = max(all_popular, key=lambda c: (c.saves_count, c.views_count))
         top_saved_clip_id = str(most_saved_clip.id)
 
     clean_cat = category.strip().lower() or "all"
-    serialized_clips: list[PopularThisWeekClipSchema] = []
-
+    matching_clips: list[tuple[Clip, str]] = []
     for clip in all_popular:
         resolved_cat = _resolve_popular_week_category(clip)
         if clean_cat != "all" and resolved_cat != clean_cat:
             continue
+        matching_clips.append((clip, resolved_cat))
 
+    total_matching = min(len(matching_clips), LIBRARY_BROWSE_CAP)
+    page_slice = matching_clips[safe_offset : min(safe_offset + safe_limit, total_matching)]
+
+    serialized_clips: list[PopularThisWeekClipSchema] = []
+    for clip, resolved_cat in page_slice:
         is_top_saved = str(clip.id) == top_saved_clip_id
         badge_label = (
             "#1 Most Saved"
@@ -803,13 +861,18 @@ def list_popular_this_week(
             )
         )
 
+    next_offset = safe_offset + len(serialized_clips)
+    has_more = next_offset < total_matching and len(serialized_clips) > 0
+
     return PopularThisWeekResponseSchema(
         category=clean_cat,
         sort_by=clean_sort,
-        total_count=len(serialized_clips),
+        total_count=total_matching,
         period_label="Past 7 Days",
         verified_authentic=True,
         clips=serialized_clips,
+        has_more=has_more,
+        next_offset=next_offset if has_more else None,
     )
 
 
