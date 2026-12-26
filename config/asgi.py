@@ -6,6 +6,7 @@ in `.env` or the shell.
 import asyncio
 from http.cookies import SimpleCookie
 import json
+import logging
 import os
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -17,6 +18,9 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings.production")
 from django.conf import settings  # noqa: E402
 from django.contrib.staticfiles.handlers import ASGIStaticFilesHandler  # noqa: E402
 from django.core.asgi import get_asgi_application  # noqa: E402
+from django.db import close_old_connections  # noqa: E402
+
+logger = logging.getLogger("apps.realtime.ws")
 
 _raw_asgi_app = get_asgi_application()
 django_asgi_app = (
@@ -25,7 +29,7 @@ django_asgi_app = (
 
 from apps.accounts.auth import (  # noqa: E402
     decode_user_from_token,
-    decode_user_from_ws_ticket,
+    verify_ws_ticket_stateless,
 )
 from apps.common.realtime import (  # noqa: E402
     get_events_since,
@@ -68,6 +72,15 @@ def _extract_ws_credentials(scope) -> tuple[str, str]:
     return ticket, ""
 
 
+def _decode_token_with_clean_db(token: str):
+    """Safely closes stale DB connections before/after resolving a cookie/Bearer JWT in a worker thread."""
+    close_old_connections()
+    try:
+        return decode_user_from_token(token)
+    finally:
+        close_old_connections()
+
+
 async def websocket_interactions_handler(scope, receive, send):
     """Authenticated native ASGI WebSocket handler for `ws://.../ws/interactions/`."""
     event = await receive()
@@ -75,12 +88,26 @@ async def websocket_interactions_handler(scope, receive, send):
         return
 
     ticket, token = _extract_ws_credentials(scope)
-    user = None
+    authenticated_user_id: str | None = None
+
     if ticket:
-        user = await asyncio.to_thread(decode_user_from_ws_ticket, ticket)
-    if not user and token:
-        user = await asyncio.to_thread(decode_user_from_token, token)
-    if not user:
+        authenticated_user_id = verify_ws_ticket_stateless(ticket)
+
+    if not authenticated_user_id and token:
+        try:
+            user = await asyncio.to_thread(_decode_token_with_clean_db, token)
+            if user and user.is_email_verified:
+                authenticated_user_id = str(user.id)
+        except Exception:
+            logger.exception("WebSocket cookie/bearer token DB lookup failed")
+
+    if not authenticated_user_id:
+        logger.warning(
+            "WebSocket rejected (4401): has_ticket=%s has_token=%s path=%s",
+            bool(ticket),
+            bool(token),
+            scope.get("path", ""),
+        )
         await send({"type": "websocket.close", "code": 4401})
         return
 

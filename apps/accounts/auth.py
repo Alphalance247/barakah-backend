@@ -83,12 +83,22 @@ def decode_user_from_token(token: str) -> User | None:
     return user
 
 
-def decode_user_from_ws_ticket(ticket: str) -> User | None:
-    """Decodes a short-lived WebSocket handshake ticket and returns the verified active User."""
+def verify_ws_ticket_stateless(ticket: str) -> str | None:
+    """
+    Statelessly verifies a short-lived (60s) WebSocket handshake ticket signed by
+    `POST /api/v1/auth/ws-ticket` (which already verified `is_active`, `is_email_verified`,
+    and `token_version` against the database moments earlier).
+    Returns the authenticated `user_id` string, or `None` if invalid/expired.
+    """
     if not ticket or ticket.count(".") != 2:
         return None
     try:
-        decoded = jwt.decode(ticket, settings.SECRET_KEY, algorithms=[JWT_ALGORITHM])
+        decoded = jwt.decode(
+            ticket,
+            settings.SECRET_KEY,
+            algorithms=[JWT_ALGORITHM],
+            leeway=15,
+        )
     except (jwt.PyJWTError, ValueError):
         return None
 
@@ -96,7 +106,23 @@ def decode_user_from_ws_ticket(ticket: str) -> User | None:
         return None
 
     user_id = decoded.get("sub")
+    return str(user_id) if user_id else None
+
+
+def decode_user_from_ws_ticket(ticket: str) -> User | None:
+    """Decodes a short-lived WebSocket handshake ticket and returns the verified active User."""
+    user_id = verify_ws_ticket_stateless(ticket)
     if not user_id:
+        return None
+
+    try:
+        decoded = jwt.decode(
+            ticket,
+            settings.SECRET_KEY,
+            algorithms=[JWT_ALGORITHM],
+            leeway=15,
+        )
+    except (jwt.PyJWTError, ValueError):
         return None
 
     user = User.objects.filter(
