@@ -4,6 +4,7 @@ Password Reset (/api/v1/auth/) and Profiles (/api/v1/profiles/).
 All errors raise StructuredAPIError so the frontend receives clear `code`, `message`, and `field_errors`.
 """
 from datetime import timedelta
+from html import escape as html_escape
 import logging
 import re
 import secrets
@@ -224,17 +225,50 @@ def _issue_verification_code(
         expires_at=timezone.now() + timedelta(minutes=30),
     )
 
+    is_signup = purpose == EmailVerificationCode.Purpose.SIGNUP_VERIFY
     subject = (
         "Verify your Barakah Sanctuary email"
-        if purpose == EmailVerificationCode.Purpose.SIGNUP_VERIFY
+        if is_signup
         else "Your Barakah Sanctuary password reset code"
+    )
+    heading = "Verify your email" if is_signup else "Reset your password"
+    intro_line = (
+        "Use the 6-digit verification code below to complete your Barakah Sanctuary signup."
+        if is_signup
+        else "Use the 6-digit code below to reset your Barakah Sanctuary password."
     )
     body = (
         f"Assalamu Alaikum {user.full_name},\n\n"
-        f"Your 6-digit Barakah verification code is: {code}\n\n"
-        f"This code is valid for 30 minutes.\n"
+        f"{intro_line}\n\n"
+        f"Your 6-digit Barakah code is: {code}\n\n"
+        f"This code is valid for 30 minutes. If you didn't request this, you can safely ignore this email.\n"
         f"May Allah bless your time with knowledge and peace.\n"
         f"— Barakah Sanctuary"
+    )
+    safe_name = html_escape(user.full_name or "Friend")
+    html_body = (
+        "<!doctype html>"
+        "<html><body style=\"margin:0;padding:24px;background-color:#FAF6EC;"
+        "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Inter,sans-serif;color:#1B2A26;\">"
+        "<div style=\"max-width:480px;margin:0 auto;background:#FFFFFF;border-radius:16px;"
+        "border:1px solid #E3EFE9;padding:32px 28px;\">"
+        "<div style=\"font-size:13px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;"
+        "color:#0F5C4D;margin-bottom:8px;\">Barakah Sanctuary</div>"
+        f"<h1 style=\"margin:0 0 12px 0;font-size:22px;line-height:1.3;color:#1B2A26;\">{heading}</h1>"
+        f"<p style=\"margin:0 0 16px 0;font-size:16px;line-height:1.6;color:#1B2A26;\">Assalamu Alaikum {safe_name},</p>"
+        f"<p style=\"margin:0 0 24px 0;font-size:15px;line-height:1.6;color:#5E6B66;\">{intro_line}</p>"
+        "<div style=\"background:#E3EFE9;border:1px solid #D4A843;border-radius:12px;"
+        "padding:18px;text-align:center;margin:0 0 24px 0;\">"
+        f"<span style=\"font-size:32px;font-weight:700;letter-spacing:0.24em;color:#0F5C4D;\">{code}</span>"
+        "</div>"
+        "<p style=\"margin:0 0 12px 0;font-size:14px;line-height:1.5;color:#5E6B66;\">"
+        "This code expires in <strong>30 minutes</strong>. If you didn't request this, you can safely ignore this email."
+        "</p>"
+        "<p style=\"margin:20px 0 0 0;font-size:14px;color:#5E6B66;\">"
+        "May Allah bless your time with knowledge and peace.<br/>"
+        "<strong style=\"color:#0F5C4D;\">&mdash; Barakah Sanctuary</strong>"
+        "</p>"
+        "</div></body></html>"
     )
     try:
         send_mail(
@@ -242,16 +276,16 @@ def _issue_verification_code(
             message=body,
             from_email=settings.DEFAULT_FROM_EMAIL,
             recipient_list=[user.email],
+            html_message=html_body,
             fail_silently=False,
         )
     except Exception as exc:
-        logger.exception("Failed to send verification email to %s", user.email)
-        if not settings.DEBUG:
-            raise StructuredAPIError(
-                status_code=503,
-                code="EMAIL_DELIVERY_FAILED",
-                message="We couldn't send your verification email right now. Please try again shortly.",
-            ) from exc
+        logger.exception("Failed to send verification email via Brevo to %s", user.email)
+        raise StructuredAPIError(
+            status_code=503,
+            code="EMAIL_DELIVERY_FAILED",
+            message="We couldn't send your verification email right now. Please try again shortly.",
+        ) from exc
     return code
 
 
@@ -347,7 +381,46 @@ def signup(request, response: HttpResponse, payload: SignUpInput):
             field_errors=field_errors,
         )
 
-    if User.objects.filter(email=normalized_email).exists():
+    existing_user = User.objects.filter(email__iexact=normalized_email).first()
+    if existing_user:
+        if existing_user.is_active and not existing_user.is_email_verified:
+            enforce_rate_limit(
+                request,
+                scope="auth_signup_resend_email",
+                limit=5,
+                window_seconds=300,
+                key_override=f"email:{normalized_email}",
+            )
+            existing_user.full_name = clean_name
+            existing_user.country_code = (
+                payload.country.strip() or existing_user.country_code or "US"
+            )
+            existing_user.set_password(payload.password)
+            existing_user.token_version = (
+                int(getattr(existing_user, "token_version", 1) or 1) + 1
+            )
+            existing_user.save(
+                update_fields=[
+                    "full_name",
+                    "country_code",
+                    "password",
+                    "token_version",
+                ]
+            )
+            _issue_verification_code(
+                existing_user,
+                purpose=EmailVerificationCode.Purpose.SIGNUP_VERIFY,
+            )
+            django_login(request, existing_user)
+            token = create_access_token(existing_user)
+            _set_auth_cookie(response, token)
+            return AuthSuccessOutput(
+                status="verification_required",
+                next_step=f"/verify-email?email={existing_user.email}&resumed=1",
+                access_token="",
+                user=_build_auth_payload(existing_user),
+            )
+
         raise StructuredAPIError(
             status_code=409,
             code="EMAIL_ALREADY_EXISTS",

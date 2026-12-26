@@ -304,3 +304,226 @@ class AuthSecurityTests(TestCase):
         self.assertIn(f"avatars/{self.user.id}/pic.jpg", deleted_keys)
         self.assertIn("videos/private_only.mp4", deleted_keys)
         self.assertNotIn("videos/shared.mp4", deleted_keys)
+
+    def test_unverified_user_blocked_from_actions_but_can_browse_explore_and_logout(self):
+        unverified = User.objects.create_user(
+            username="pending_verify",
+            email="pending_verify@example.com",
+            password=self.password,
+            full_name="Pending User",
+            is_email_verified=False,
+        )
+        headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {create_access_token(unverified)}",
+            "HTTP_HOST": "localhost",
+        }
+
+        # Protected actions must return 403 EMAIL_NOT_VERIFIED
+        r_profile = self.client.get("/api/v1/profiles/me", **headers)
+        self.assertEqual(r_profile.status_code, 403)
+        self.assertEqual(r_profile.json()["code"], "EMAIL_NOT_VERIFIED")
+
+        r_topics = self.client.put(
+            "/api/v1/auth/onboarding-topics",
+            data=json.dumps({"topic_slugs": ["quran", "seerah", "tafsir"]}),
+            content_type="application/json",
+            **headers,
+        )
+        self.assertEqual(r_topics.status_code, 403)
+        self.assertEqual(r_topics.json()["code"], "EMAIL_NOT_VERIFIED")
+
+        # Explore feed still works cleanly in guest mode
+        r_feed = self.client.get("/api/v1/feed/?tab=explore", **headers)
+        self.assertEqual(r_feed.status_code, 200)
+
+        # Logout still works so the user can switch email / go back to sign up
+        r_logout = self.client.post("/api/v1/auth/logout", **headers)
+        self.assertEqual(r_logout.status_code, 200)
+
+    def test_signup_with_existing_unverified_email_resumes_verification_and_rotates_code(self):
+        first_resp = self.client.post(
+            "/api/v1/auth/signup",
+            data=json.dumps(
+                {
+                    "full_name": "First Attempt",
+                    "email": "resume.me@example.com",
+                    "password": "FirstPassword123!",
+                    "country": "NG",
+                }
+            ),
+            content_type="application/json",
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(first_resp.status_code, 200)
+        first_code = (
+            EmailVerificationCode.objects.filter(
+                user__email="resume.me@example.com",
+                purpose=EmailVerificationCode.Purpose.SIGNUP_VERIFY,
+                is_used=False,
+            )
+            .latest("created_at")
+            .code
+        )
+
+        # User abandons verification and comes back later to sign up again with the same email
+        second_resp = self.client.post(
+            "/api/v1/auth/signup",
+            data=json.dumps(
+                {
+                    "full_name": "Returned User",
+                    "email": "resume.me@example.com",
+                    "password": "UpdatedPassword123!",
+                    "country": "US",
+                }
+            ),
+            content_type="application/json",
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(second_resp.status_code, 200)
+        body = second_resp.json()
+        self.assertEqual(body["status"], "verification_required")
+        self.assertEqual(
+            body["next_step"],
+            "/verify-email?email=resume.me@example.com&resumed=1",
+        )
+        self.assertEqual(body["user"]["full_name"], "Returned User")
+        self.assertFalse(body["user"]["is_email_verified"])
+
+        # Only one user row exists, password was refreshed, old code invalidated, fresh code works
+        user = User.objects.get(email="resume.me@example.com")
+        self.assertTrue(user.check_password("UpdatedPassword123!"))
+        fresh_code_obj = EmailVerificationCode.objects.filter(
+            user=user,
+            purpose=EmailVerificationCode.Purpose.SIGNUP_VERIFY,
+            is_used=False,
+        ).latest("created_at")
+        self.assertFalse(
+            EmailVerificationCode.objects.filter(
+                user=user, code=first_code, is_used=False
+            ).exclude(id=fresh_code_obj.id).exists()
+        )
+
+        verify_resp = self.client.post(
+            "/api/v1/auth/verify-email",
+            data=json.dumps(
+                {
+                    "email": "resume.me@example.com",
+                    "code": fresh_code_obj.code,
+                }
+            ),
+            content_type="application/json",
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(verify_resp.status_code, 200)
+        user.refresh_from_db()
+        self.assertTrue(user.is_email_verified)
+
+    def test_signup_with_existing_verified_email_still_returns_409(self):
+        resp = self.client.post(
+            "/api/v1/auth/signup",
+            data=json.dumps(
+                {
+                    "full_name": "Imposter Name",
+                    "email": self.user.email,
+                    "password": "AttackerPassword123!",
+                    "country": "GB",
+                }
+            ),
+            content_type="application/json",
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()["code"], "EMAIL_ALREADY_EXISTS")
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(self.password))
+        self.assertTrue(self.user.is_email_verified)
+
+
+class BrevoEmailDeliveryTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_brevo_api_backend_builds_valid_v3_payload_with_api_key_header(self):
+        from unittest.mock import MagicMock, patch
+        from django.core.mail import EmailMultiAlternatives
+        from django.test import override_settings
+        from apps.common.email_backends import BrevoAPIEmailBackend
+
+        captured = {}
+
+        def fake_urlopen(req, timeout=15):
+            captured["url"] = req.full_url
+            captured["api_key"] = req.get_header("Api-key")
+            captured["payload"] = json.loads(req.data.decode("utf-8"))
+            resp = MagicMock()
+            resp.status = 201
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+
+        msg = EmailMultiAlternatives(
+            subject="Verify your Barakah Sanctuary email",
+            body="Your code is 654321",
+            from_email="Barakah Sanctuary <sender@example.com>",
+            to=["maryam@example.com"],
+        )
+        msg.attach_alternative("<p>Your code is <strong>654321</strong></p>", "text/html")
+
+        with override_settings(BREVO_API_KEY="xkeysib-test-key"):
+            backend = BrevoAPIEmailBackend()
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                sent = backend.send_messages([msg])
+
+        self.assertEqual(sent, 1)
+        self.assertEqual(captured["url"], "https://api.brevo.com/v3/smtp/email")
+        self.assertEqual(captured["api_key"], "xkeysib-test-key")
+        payload = captured["payload"]
+        self.assertEqual(payload["sender"], {"email": "sender@example.com", "name": "Barakah Sanctuary"})
+        self.assertEqual(payload["to"], [{"email": "maryam@example.com"}])
+        self.assertEqual(payload["textContent"], "Your code is 654321")
+        self.assertIn("654321", payload["htmlContent"])
+
+    def test_brevo_api_backend_raises_when_api_key_missing(self):
+        from django.core.mail import EmailMessage
+        from django.test import override_settings
+        from apps.common.email_backends import BrevoAPIEmailBackend
+
+        msg = EmailMessage(
+            subject="Verify",
+            body="Code",
+            from_email="sender@example.com",
+            to=["user@example.com"],
+        )
+        with override_settings(BREVO_API_KEY=""):
+            backend = BrevoAPIEmailBackend()
+            with self.assertRaises(RuntimeError):
+                backend.send_messages([msg])
+
+    def test_verification_email_sends_escaped_html_and_otp(self):
+        from django.core import mail
+        from django.test import override_settings
+        from apps.accounts.api import _issue_verification_code
+
+        user = User.objects.create_user(
+            username="escaped_user",
+            email="escaped@example.com",
+            password="SanctuaryPass123!",
+            full_name="<b>Yusuf</b>",
+            is_email_verified=False,
+        )
+
+        with override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend"):
+            code = _issue_verification_code(user)
+
+        self.assertEqual(len(mail.outbox), 1)
+        sent = mail.outbox[0]
+        self.assertIn(code, sent.body)
+        self.assertEqual(len(sent.alternatives), 1)
+        html_body, mimetype = sent.alternatives[0]
+        self.assertEqual(mimetype, "text/html")
+        self.assertIn(code, html_body)
+        self.assertIn("&lt;b&gt;Yusuf&lt;/b&gt;", html_body)
+        self.assertNotIn("<b>Yusuf</b>", html_body)

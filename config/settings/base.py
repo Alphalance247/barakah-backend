@@ -163,20 +163,14 @@ AUTH_COOKIE_SAMESITE = _raw_samesite if _raw_samesite in ("Lax", "Strict", "None
 BARAKAH_CDN_BASE_URL = os.getenv("BARAKAH_CDN_BASE_URL", "").rstrip("/")
 BARAKAH_MEDIA_CACHE_MAX_AGE = 604800  # 7 days edge cache
 
-# Email Configuration (Console in local dev; overridden to SMTP in production.py)
-EMAIL_BACKEND = os.getenv(
-    "DJANGO_EMAIL_BACKEND",
-    "django.core.mail.backends.console.EmailBackend",
-)
+# Email Configuration (100% Brevo v3 HTTPS API — works locally and on Railway without SMTP ports)
+EMAIL_BACKEND = "apps.common.email_backends.BrevoAPIEmailBackend"
+BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()
+EMAIL_API_TIMEOUT = int(os.getenv("EMAIL_API_TIMEOUT", "15"))
 DEFAULT_FROM_EMAIL = os.getenv(
     "DEFAULT_FROM_EMAIL",
     "Barakah Sanctuary <noreply@barakah.app>",
 )
-EMAIL_HOST = os.getenv("EMAIL_HOST", "smtp.gmail.com")
-EMAIL_PORT = int(os.getenv("EMAIL_PORT", "587"))
-EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "True").lower() in ("true", "1", "yes")
-EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "")
-EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
 
 # Structured Logging (stdout/stderr ready for container & cloud log aggregators)
 LOGGING = {

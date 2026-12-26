@@ -25,6 +25,7 @@ COPY . .
 RUN DJANGO_SECRET_KEY="build-only-placeholder-secret-key-not-used-at-runtime-00000000" \
     DJANGO_ADMIN_PATH="build-only-admin/" \
     DATABASE_URL="postgresql://build:build@localhost:5432/build" \
+    BREVO_API_KEY="build-only-placeholder-brevo-key" \
     python manage.py collectstatic --noinput
 
 # Run as a non-root user

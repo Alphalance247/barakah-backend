@@ -221,11 +221,12 @@ STORAGES = {
     },
 }
 
-# Production Email (SMTP by default — never silently console-only)
-EMAIL_BACKEND = os.getenv(
-    "DJANGO_EMAIL_BACKEND",
-    "django.core.mail.backends.smtp.EmailBackend",
-)
+# Production Email (100% Brevo v3 HTTPS API — fail fast on boot if BREVO_API_KEY is missing)
+if not BREVO_API_KEY:  # noqa: F405
+    raise ImproperlyConfigured(
+        "BREVO_API_KEY must be set in production (use a Brevo v3 API key starting with 'xkeysib-')."
+    )
+EMAIL_BACKEND = "apps.common.email_backends.BrevoAPIEmailBackend"
 
 # Optional Sentry Error Tracking (activates automatically when SENTRY_DSN is set)
 SENTRY_DSN = os.getenv("SENTRY_DSN", "").strip()

@@ -403,6 +403,8 @@ def get_home_feed(
         user = require_authenticated_user(request)
     else:
         user = get_optional_user(request)
+        if user and not user.is_email_verified:
+            user = None
 
     liked_clip_ids: set[str] = set()
     saved_clip_ids: set[str] = set()
@@ -758,7 +760,7 @@ def mark_clip_watched(
         )
 
     user = get_optional_user(request)
-    if not user:
+    if not user or not user.is_email_verified:
         return {
             "status": "ok",
             "authenticated": False,
@@ -931,10 +933,10 @@ def refresh_daily_feed(
     """
     refresh_seed = random.randint(1000, 999999)
     user = get_optional_user(request)
-    if not user or tab == "following":
+    if not user or not user.is_email_verified or tab == "following":
         return {
             "status": "refreshed",
-            "authenticated": bool(user),
+            "authenticated": bool(user and user.is_email_verified),
             "tab": tab,
             "refresh_seed": refresh_seed,
         }

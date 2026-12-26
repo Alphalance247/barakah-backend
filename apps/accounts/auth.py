@@ -91,10 +91,15 @@ def get_optional_user(request: HttpRequest) -> User | None:
     return None
 
 
-def require_authenticated_user(request: HttpRequest) -> User:
+def require_authenticated_user(
+    request: HttpRequest,
+    *,
+    allow_unverified: bool = False,
+) -> User:
     """
     Strict authentication guard for protected Barakah endpoints.
-    Returns the logged-in User or raises a 401 AUTH_REQUIRED StructuredAPIError.
+    Returns the logged-in verified User, raises 401 AUTH_REQUIRED if not signed in,
+    or raises 403 EMAIL_NOT_VERIFIED if the account has not verified its email yet.
     """
     from .api import StructuredAPIError
 
@@ -104,5 +109,11 @@ def require_authenticated_user(request: HttpRequest) -> User:
             status_code=401,
             code="AUTH_REQUIRED",
             message="Authentication required. Please log in to your Barakah account to perform this action.",
+        )
+    if not allow_unverified and not user.is_email_verified:
+        raise StructuredAPIError(
+            status_code=403,
+            code="EMAIL_NOT_VERIFIED",
+            message="Please verify your email address before performing this action.",
         )
     return user
