@@ -487,3 +487,29 @@ class ModerationEndToEndTests(TestCase):
             ).exists()
         )
         self.assertEqual(ClipReport.objects.filter(clip=clip).count(), 1)
+
+    def test_tier1_image_clamped_to_1920px_and_100mb_upload_limit(self):
+        from apps.common.validators import MAX_UPLOAD_FILE_BYTES
+        from apps.moderation.media import MAX_IMAGE_SIDE_PX
+
+        self.assertEqual(MAX_UPLOAD_FILE_BYTES, 100 * 1024 * 1024)
+        self.assertEqual(MAX_IMAGE_SIDE_PX, 1920)
+
+        # Upload an oversized 2400x1600 image and verify S1 clamps it cleanly to <= 1920px
+        buf = io.BytesIO()
+        Image.new("RGB", (2400, 1600), (15, 92, 77)).save(buf, format="JPEG", quality=95)
+        buf.seek(0)
+        uploaded = SimpleUploadedFile("large.jpg", buf.read(), content_type="image/jpeg")
+        res = self.client.post(
+            "/api/v1/content/upload-media",
+            data={"file": uploaded},
+            **self._auth(self.uploader),
+        )
+        self.assertEqual(res.status_code, 200)
+        media = UploadedMedia.objects.get(id=res.json()["upload_id"])
+        norm = probe_and_normalize(media)
+        self.assertTrue(norm.ok)
+        self.assertLessEqual(norm.width or 0, 1920)
+        self.assertLessEqual(norm.height or 0, 1920)
+        self.assertEqual(norm.width, 1920)
+        self.assertEqual(norm.height, 1280)

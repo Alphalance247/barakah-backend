@@ -98,7 +98,7 @@ _BLOCKED_REGEX = re.compile(
 )
 
 
-MAX_UPLOAD_FILE_BYTES = 50 * 1024 * 1024  # 50 MB
+MAX_UPLOAD_FILE_BYTES = 100 * 1024 * 1024  # 100 MB (normalized/compressed on upload)
 MAX_AVATAR_FILE_BYTES = 5 * 1024 * 1024  # 5 MB
 
 ALLOWED_IMAGE_FORMATS = {

@@ -24,7 +24,11 @@ from apps.moderation.services import get_quarantine_storage, read_quarantine_byt
 
 logger = logging.getLogger(__name__)
 
-MAX_IMAGE_SIDE_PX = 4096
+MAX_IMAGE_SIDE_PX = 1920
+IMAGE_JPEG_QUALITY = 88
+VIDEO_NORMALIZE_CRF = 22
+VIDEO_NORMALIZE_PRESET = "veryfast"
+VIDEO_POSTER_MAX_SIDE_PX = 1080
 AI_FRAME_MAX_SIDE_PX = 512
 MAX_AI_FRAMES = 30
 PHASH_DEDUP_BITS = 6
@@ -111,12 +115,162 @@ def _run_ffprobe(file_path: str) -> dict | None:
         return None
 
 
+def extract_video_poster_bytes(
+    video_bytes: bytes,
+    *,
+    suffix: str = ".mp4",
+    duration_ms: int | None = None,
+) -> bytes | None:
+    """
+    Extracts a crisp HD JPEG poster frame from `video_bytes` using `ffmpeg`.
+    Seeks slightly past 0.0s (15% in, clamped to 0.3s..3.0s) to skip black fade-in frames,
+    caps the longest edge at 1080px, and returns optimized progressive JPEG bytes.
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin or not video_bytes:
+        return None
+
+    seek_sec = 0.8
+    if duration_ms and duration_ms > 0:
+        dur_sec = duration_ms / 1000.0
+        seek_sec = min(3.0, max(0.3, dur_sec * 0.15))
+        if dur_sec < 1.0:
+            seek_sec = 0.0
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src_path = Path(tmpdir) / f"src{suffix or '.mp4'}"
+        out_path = Path(tmpdir) / "poster.jpg"
+        src_path.write_bytes(video_bytes)
+
+        for try_seek in (seek_sec, 0.0):
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-ss",
+                f"{try_seek:.2f}",
+                "-i",
+                str(src_path),
+                "-frames:v",
+                "1",
+                "-vf",
+                f"scale='min({VIDEO_POSTER_MAX_SIDE_PX},iw)':'min({VIDEO_POSTER_MAX_SIDE_PX},ih)':force_original_aspect_ratio=decrease",
+                "-q:v",
+                "3",
+                str(out_path),
+            ]
+            try:
+                res = subprocess.run(cmd, capture_output=True, timeout=30, check=False)
+                if res.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+                    raw_jpg = out_path.read_bytes()
+                    try:
+                        with Image.open(io.BytesIO(raw_jpg)) as im:
+                            rgb = im.convert("RGB")
+                            buf = io.BytesIO()
+                            rgb.save(buf, format="JPEG", quality=85, optimize=True, progressive=True)
+                            return buf.getvalue()
+                    except Exception:
+                        return raw_jpg
+            except Exception:
+                logger.warning("ffmpeg poster extraction failed", exc_info=True)
+                return None
+    return None
+
+
+def _normalize_video_with_ffmpeg(
+    ffmpeg_bin: str,
+    src_path: Path,
+    out_path: Path,
+    *,
+    max_seconds: int,
+    has_audio: bool,
+) -> bool:
+    """
+    Normalizes an uploaded video into a universally playable, crisp, fast-starting MP4:
+    - H.264 High Profile (yuv420p 8-bit SDR — fixes iPhone HEVC/10-bit HDR color & compatibility)
+    - Capped at 1080p (1080x1920 portrait / 1920x1080 landscape, never upscaling lower-res sources)
+    - CRF 22 (`-preset veryfast`) for Instagram-grade sharpness at efficient streaming bitrates
+    - `-movflags +faststart` so playback begins in < 300ms over CloudFront
+    - AAC 128 kbps stereo with EBU R128 loudness normalization (`loudnorm`) when audio is present
+    - Automatically enforces the strict 120s (`max_seconds`) clip cap
+    """
+    scale_filter = (
+        "scale='if(gt(iw,ih),min(1920,iw),min(1080,iw))':"
+        "'if(gt(iw,ih),min(1080,ih),min(1920,ih))':"
+        "force_original_aspect_ratio=decrease,"
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    )
+    base_cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-i",
+        str(src_path),
+        "-t",
+        str(max_seconds),
+        "-map",
+        "0:v:0",
+        "-vf",
+        scale_filter,
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "high",
+        "-level",
+        "4.1",
+        "-pix_fmt",
+        "yuv420p",
+        "-crf",
+        str(VIDEO_NORMALIZE_CRF),
+        "-preset",
+        VIDEO_NORMALIZE_PRESET,
+        "-movflags",
+        "+faststart",
+    ]
+    if has_audio:
+        cmd_with_loudnorm = [
+            *base_cmd,
+            "-map",
+            "0:a:0?",
+            "-af",
+            "loudnorm=I=-16:TP=-1.5:LRA=11",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ar",
+            "48000",
+            str(out_path),
+        ]
+        res = subprocess.run(cmd_with_loudnorm, capture_output=True, timeout=240, check=False)
+        if res.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+            return True
+        cmd_plain_audio = [
+            *base_cmd,
+            "-map",
+            "0:a:0?",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ar",
+            "48000",
+            str(out_path),
+        ]
+        res2 = subprocess.run(cmd_plain_audio, capture_output=True, timeout=240, check=False)
+        return res2.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0
+
+    cmd_video_only = [*base_cmd, "-an", str(out_path)]
+    res = subprocess.run(cmd_video_only, capture_output=True, timeout=240, check=False)
+    return res.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0
+
+
 def probe_and_normalize(upload: UploadedMedia) -> ProbeResult:
     """
-    S1 File check:
-    - Images: strips EXIF metadata (GPS/device info), clamps resolution to <= 4096 px, computes SHA-256.
-    - Videos: probes duration/dimensions via ffprobe (when available), trims >120s to 120s via ffmpeg,
-      computes SHA-256 on the final normalized bytes.
+    S1 File check & Tier-1 Media Quality Normalization:
+    - Images: EXIF-transposes & strips GPS/camera EXIF, caps resolution at <= 1920px,
+      saves crisp progressive JPEG / WebP (`quality=88`), computes SHA-256.
+    - Videos: probes duration/dimensions via ffprobe, normalizes via ffmpeg into universal
+      1080p-capped H.264 High (`yuv420p`, CRF 22, `+faststart`, `loudnorm` AAC 128k, <= 120s),
+      and updates final normalized bytes, dimensions, duration, and SHA-256.
     """
     q_storage = get_quarantine_storage()
     try:
@@ -136,10 +290,21 @@ def probe_and_normalize(upload: UploadedMedia) -> ProbeResult:
                     img.thumbnail((MAX_IMAGE_SIDE_PX, MAX_IMAGE_SIDE_PX), Image.Resampling.LANCZOS)
                 out_buf = io.BytesIO()
                 save_fmt = "PNG" if fmt == "PNG" else ("WEBP" if fmt == "WEBP" else "JPEG")
-                if save_fmt == "JPEG" and img.mode not in ("RGB", "L"):
-                    img = img.convert("RGB")
-                # Saving without `exif=` strips GPS and camera metadata (§6.1)
-                img.save(out_buf, format=save_fmt, quality=90)
+                if save_fmt == "JPEG":
+                    if img.mode not in ("RGB", "L"):
+                        img = img.convert("RGB")
+                    # Saving without `exif=` strips GPS and camera metadata (§6.1)
+                    img.save(
+                        out_buf,
+                        format="JPEG",
+                        quality=IMAGE_JPEG_QUALITY,
+                        optimize=True,
+                        progressive=True,
+                    )
+                elif save_fmt == "WEBP":
+                    img.save(out_buf, format="WEBP", quality=IMAGE_JPEG_QUALITY, method=4)
+                else:
+                    img.save(out_buf, format="PNG", optimize=True)
                 cleaned = out_buf.getvalue()
                 width, height = img.size
         except Exception as exc:
@@ -167,7 +332,7 @@ def probe_and_normalize(upload: UploadedMedia) -> ProbeResult:
         upload.height = height
         return ProbeResult(ok=True, sha256=sha, width=width, height=height)
 
-    # Video probing & auto-trimming to <= 120s
+    # Video probing, 1080p H.264/faststart/loudnorm normalization, and <= 120s auto-trim
     max_seconds = int(getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 120))
     duration_ms: int | None = None
     width: int | None = None
@@ -190,6 +355,9 @@ def probe_and_normalize(upload: UploadedMedia) -> ProbeResult:
             if not video_streams:
                 return ProbeResult(ok=False, error="Uploaded video file contains no video track.")
 
+            audio_streams = [
+                s for s in probe.get("streams", []) if s.get("codec_type") == "audio"
+            ]
             vstream = video_streams[0]
             width = int(vstream.get("width") or 0) or None
             height = int(vstream.get("height") or 0) or None
@@ -201,32 +369,79 @@ def probe_and_normalize(upload: UploadedMedia) -> ProbeResult:
                 except (TypeError, ValueError):
                     duration_ms = None
 
-            if duration_ms and duration_ms > max_seconds * 1000 and ffmpeg_bin:
-                trimmed_path = Path(tmpdir) / f"trimmed{suffix}"
-                res = subprocess.run(
-                    [
+            if ffmpeg_bin:
+                normalized_path = Path(tmpdir) / "normalized.mp4"
+                try:
+                    normalized_ok = _normalize_video_with_ffmpeg(
                         ffmpeg_bin,
-                        "-y",
-                        "-i",
-                        str(src_path),
-                        "-t",
-                        str(max_seconds),
-                        "-c",
-                        "copy",
-                        str(trimmed_path),
-                    ],
-                    capture_output=True,
-                    timeout=90,
-                    check=False,
-                )
-                if res.returncode == 0 and trimmed_path.is_file() and trimmed_path.stat().st_size > 0:
-                    final_bytes = trimmed_path.read_bytes()
-                    duration_ms = max_seconds * 1000
+                        src_path,
+                        normalized_path,
+                        max_seconds=max_seconds,
+                        has_audio=bool(audio_streams),
+                    )
+                except Exception:
+                    logger.warning(
+                        "ffmpeg normalization failed for %s; falling back to trim/raw",
+                        upload.storage_key,
+                        exc_info=True,
+                    )
+                    normalized_ok = False
+
+                if normalized_ok:
+                    final_bytes = normalized_path.read_bytes()
+                    norm_probe = _run_ffprobe(str(normalized_path))
+                    if norm_probe and norm_probe.get("streams"):
+                        norm_vs = [
+                            s for s in norm_probe["streams"] if s.get("codec_type") == "video"
+                        ]
+                        if norm_vs:
+                            width = int(norm_vs[0].get("width") or width or 0) or width
+                            height = int(norm_vs[0].get("height") or height or 0) or height
+                        norm_dur = norm_probe.get("format", {}).get("duration")
+                        if norm_dur:
+                            try:
+                                duration_ms = min(
+                                    int(float(norm_dur) * 1000), max_seconds * 1000
+                                )
+                            except (TypeError, ValueError):
+                                pass
                     try:
                         q_storage.delete(upload.storage_key)
                         q_storage.save(upload.storage_key, ContentFile(final_bytes))
                     except Exception:
-                        logger.warning("Could not save trimmed video back to quarantine %s", upload.storage_key)
+                        logger.warning(
+                            "Could not save normalized video back to quarantine %s",
+                            upload.storage_key,
+                        )
+                elif duration_ms and duration_ms > max_seconds * 1000:
+                    trimmed_path = Path(tmpdir) / f"trimmed{suffix}"
+                    res = subprocess.run(
+                        [
+                            ffmpeg_bin,
+                            "-y",
+                            "-i",
+                            str(src_path),
+                            "-t",
+                            str(max_seconds),
+                            "-c",
+                            "copy",
+                            str(trimmed_path),
+                        ],
+                        capture_output=True,
+                        timeout=90,
+                        check=False,
+                    )
+                    if res.returncode == 0 and trimmed_path.is_file() and trimmed_path.stat().st_size > 0:
+                        final_bytes = trimmed_path.read_bytes()
+                        duration_ms = max_seconds * 1000
+                        try:
+                            q_storage.delete(upload.storage_key)
+                            q_storage.save(upload.storage_key, ContentFile(final_bytes))
+                        except Exception:
+                            logger.warning(
+                                "Could not save trimmed video back to quarantine %s",
+                                upload.storage_key,
+                            )
 
     sha = compute_sha256(final_bytes)
     UploadedMedia.objects.filter(id=upload.id).update(
