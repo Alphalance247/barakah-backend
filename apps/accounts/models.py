@@ -1,7 +1,7 @@
 """
 Custom User, PasswordResetToken, and CreatorFollow models for Barakah.
 Supports Email authentication, Country/Region from onboarding,
-Scholar verification badges, and configurable Daily Mindful Watch Limits (20/30/50).
+Scholar verification badges, and configurable Daily Mindful Watch Limits (30/50/75).
 """
 import uuid
 from django.contrib.auth.models import AbstractUser
@@ -18,9 +18,9 @@ class User(AbstractUser):
         MODERATOR = "MODERATOR", "Sanctuary Moderator"
 
     class DailyLimitChoices(models.IntegerChoices):
-        TWENTY = 20, "20 clips / day"
         THIRTY = 30, "30 clips / day"
         FIFTY = 50, "50 clips / day"
+        SEVENTY_FIVE = 75, "75 clips / day"
 
     class TrustLevel(models.TextChoices):
         RESTRICTED = "RESTRICTED", "Restricted (human review required)"
@@ -67,7 +67,7 @@ class User(AbstractUser):
     # Mindful Consumption Preferences
     daily_watch_limit = models.PositiveSmallIntegerField(
         choices=DailyLimitChoices.choices,
-        default=DailyLimitChoices.TWENTY,
+        default=DailyLimitChoices.THIRTY,
     )
     is_email_verified = models.BooleanField(
         default=False,

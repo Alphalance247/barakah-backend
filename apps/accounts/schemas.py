@@ -69,7 +69,7 @@ class AuthSuccessOutput(Schema):
 
 
 class UpdateWatchLimitInput(Schema):
-    daily_watch_limit: Literal[20, 30, 50]
+    daily_watch_limit: Literal[30, 50, 75]
 
 
 class UpdateProfileInput(Schema):

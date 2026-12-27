@@ -1,6 +1,6 @@
 """
 Media probing, EXIF stripping, SHA-256 hashing, and AI frame/audio preparation (§6.1, §8).
-Uses `ffprobe`/`ffmpeg` when available on PATH for video probing, 120s trimming, frame sampling,
+Uses `ffprobe`/`ffmpeg` when available on PATH for video probing, 180s trimming, frame sampling,
 and silence-trimmed audio extraction; falls back gracefully when ffmpeg is not installed locally.
 """
 from dataclasses import dataclass, field
@@ -191,7 +191,7 @@ def _normalize_video_with_ffmpeg(
     - CRF 22 (`-preset veryfast`) for Instagram-grade sharpness at efficient streaming bitrates
     - `-movflags +faststart` so playback begins in < 300ms over CloudFront
     - AAC 128 kbps stereo with EBU R128 loudness normalization (`loudnorm`) when audio is present
-    - Automatically enforces the strict 120s (`max_seconds`) clip cap
+    - Automatically enforces the strict 180s (`max_seconds`) clip cap
     """
     scale_filter = (
         "scale='if(gt(iw,ih),min(1920,iw),min(1080,iw))':"
@@ -269,7 +269,7 @@ def probe_and_normalize(upload: UploadedMedia) -> ProbeResult:
     - Images: EXIF-transposes & strips GPS/camera EXIF, caps resolution at <= 1920px,
       saves crisp progressive JPEG / WebP (`quality=88`), computes SHA-256.
     - Videos: probes duration/dimensions via ffprobe, normalizes via ffmpeg into universal
-      1080p-capped H.264 High (`yuv420p`, CRF 22, `+faststart`, `loudnorm` AAC 128k, <= 120s),
+      1080p-capped H.264 High (`yuv420p`, CRF 22, `+faststart`, `loudnorm` AAC 128k, <= 180s),
       and updates final normalized bytes, dimensions, duration, and SHA-256.
     """
     q_storage = get_quarantine_storage()
@@ -332,8 +332,8 @@ def probe_and_normalize(upload: UploadedMedia) -> ProbeResult:
         upload.height = height
         return ProbeResult(ok=True, sha256=sha, width=width, height=height)
 
-    # Video probing, 1080p H.264/faststart/loudnorm normalization, and <= 120s auto-trim
-    max_seconds = int(getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 120))
+    # Video probing, 1080p H.264/faststart/loudnorm normalization, and <= 180s auto-trim
+    max_seconds = int(getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 180))
     duration_ms: int | None = None
     width: int | None = None
     height: int | None = None

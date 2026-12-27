@@ -146,10 +146,10 @@ TRUSTED_PROXY_IPS = [
     if ip.strip()
 ]
 
-# Barakah Domain Constants (2-minute / 120s maximum video duration with auto-trim)
-BARAKAH_MAX_CLIP_DURATION_SECONDS = 120
-BARAKAH_DEFAULT_DAILY_WATCH_LIMIT = 20
-BARAKAH_ALLOWED_DAILY_LIMITS = (20, 30, 50)
+# Barakah Domain Constants (3-minute / 180s maximum video duration with auto-trim)
+BARAKAH_MAX_CLIP_DURATION_SECONDS = 180
+BARAKAH_DEFAULT_DAILY_WATCH_LIMIT = 30
+BARAKAH_ALLOWED_DAILY_LIMITS = (30, 50, 75)
 
 # Admin URL path (defaults to "admin/" locally; production.py requires a custom non-default path)
 _raw_admin_path = os.getenv("DJANGO_ADMIN_PATH", "admin/").strip().strip("/")

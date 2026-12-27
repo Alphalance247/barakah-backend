@@ -25,7 +25,7 @@ class FeedAndInteractionTests(TestCase):
             password="StrongPassword123!",
             full_name="Viewer One",
             is_email_verified=True,
-            daily_watch_limit=20,
+            daily_watch_limit=30,
         )
         self.viewer_token = create_access_token(self.viewer)
         self.viewer_headers = {
@@ -118,7 +118,7 @@ class FeedAndInteractionTests(TestCase):
             HTTP_HOST="localhost",
         )
         self.assertEqual(r_guest.status_code, 200)
-        self.assertEqual(r_guest.json()["effective_limit"], 20)
+        self.assertEqual(r_guest.json()["effective_limit"], 30)
         self.assertFalse(r_guest.json()["can_extend_today"])
 
         # Authenticated user can extend at most twice (+20 max/day)
@@ -143,8 +143,8 @@ class FeedAndInteractionTests(TestCase):
         DailyWatchSession.objects.create(
             user=self.viewer,
             fajr_cycle_date=cycle_date,
-            watched_count=20,
-            carried_watched_count=20,
+            watched_count=30,
+            carried_watched_count=30,
         )
         r = self.client.get("/api/v1/feed?tab=following", follow=True, **self.viewer_headers)
         self.assertEqual(r.status_code, 200)
@@ -288,7 +288,7 @@ class FeedAndInteractionTests(TestCase):
         )
         self.assertEqual(r_reshare.status_code, 401)
 
-    def test_base64_avatar_rejected_and_health_reports_120s(self):
+    def test_base64_avatar_rejected_and_health_reports_180s_and_30_limit(self):
         r_avatar = self.client.patch(
             "/api/v1/profiles/me",
             data='{"avatar_url": "data:image/png;base64,iVBORw0KGgo="}',
@@ -300,7 +300,27 @@ class FeedAndInteractionTests(TestCase):
 
         r_health = self.client.get("/api/v1/health", HTTP_HOST="localhost")
         self.assertEqual(r_health.status_code, 200)
-        self.assertEqual(r_health.json()["max_clip_duration_seconds"], 120)
+        self.assertEqual(r_health.json()["max_clip_duration_seconds"], 180)
+        self.assertEqual(r_health.json()["default_daily_watch_limit"], 30)
+
+        # Upgrading daily watch limit (30 -> 50 -> 75) persists and updates effective feed quota
+        r_up50 = self.client.patch(
+            "/api/v1/profiles/me/watch-limit",
+            data='{"daily_watch_limit": 50}',
+            content_type="application/json",
+            **self.viewer_headers,
+        )
+        self.assertEqual(r_up50.status_code, 200)
+        self.assertEqual(r_up50.json()["daily_watch_limit"], 50)
+
+        r_up75 = self.client.patch(
+            "/api/v1/profiles/me/watch-limit",
+            data='{"daily_watch_limit": 75}',
+            content_type="application/json",
+            **self.viewer_headers,
+        )
+        self.assertEqual(r_up75.status_code, 200)
+        self.assertEqual(r_up75.json()["daily_watch_limit"], 75)
 
 
 class FeedRankingTests(TestCase):

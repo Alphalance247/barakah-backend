@@ -101,8 +101,9 @@ def _apply_library_filters_and_sort(
     clean_filter = filter_key.strip().lower()
     if clean_filter and clean_filter != "all":
         if clean_filter == "clips":
-            # Short Clips filter: Vertical Reels <= 120s (2 minutes)
-            qs = qs.filter(format=Clip.FormatChoices.REEL, duration_seconds__lte=120)
+            # Short Clips filter: Vertical Reels <= 180s (3 minutes)
+            max_cap = getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 180)
+            qs = qs.filter(format=Clip.FormatChoices.REEL, duration_seconds__lte=max_cap)
         elif clean_filter == "under_60s":
             # Quick < 1 min short clips
             qs = qs.filter(duration_seconds__lte=60)
@@ -919,7 +920,7 @@ def get_library_watch_queue(
     clean_cat = category.strip().lower() or "all"
     clean_sort = sort_by.strip().lower() or "recent"
     clean_q = q.strip()
-    max_cap = getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 120)
+    max_cap = getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 180)
 
     liked_clip_ids: set[str] = set()
     saved_clip_ids: set[str] = set()

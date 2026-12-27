@@ -625,3 +625,67 @@ class BrevoEmailDeliveryTests(TestCase):
         self.assertIn(code, html_body)
         self.assertIn("&lt;b&gt;Yusuf&lt;/b&gt;", html_body)
         self.assertNotIn("<b>Yusuf</b>", html_body)
+
+    def test_onboarding_prompts_if_skipped_and_never_reprompts_once_completed(self):
+        from datetime import timedelta
+        from django.utils import timezone
+
+        # 1. User verifies email on a fresh client (no prior cookie) -> verify-email sets auth cookie!
+        fresh_client = Client()
+        user = User.objects.create_user(
+            username="onboard_flow",
+            email="onboard.flow@example.com",
+            password="SanctuaryPass123!",
+            full_name="Onboard Flow",
+            is_email_verified=False,
+            onboarding_completed=False,
+        )
+        code_obj = EmailVerificationCode.objects.create(
+            user=user,
+            code="482910",
+            purpose=EmailVerificationCode.Purpose.SIGNUP_VERIFY,
+            expires_at=timezone.now() + timedelta(minutes=15),
+        )
+        r_verify = fresh_client.post(
+            "/api/v1/auth/verify-email",
+            data=json.dumps({"email": user.email, "code": code_obj.code}),
+            content_type="application/json",
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(r_verify.status_code, 200)
+        self.assertEqual(r_verify.json()["next_step"], "/onboarding")
+        self.assertIn("barakah_http_token", r_verify.cookies)
+
+        # 2. If user skips onboarding, logging out and logging back in prompts /onboarding again
+        fresh_client.post("/api/v1/auth/logout", HTTP_HOST="localhost")
+        r_login_skipped = fresh_client.post(
+            "/api/v1/auth/login",
+            data=json.dumps({"email": user.email, "password": "SanctuaryPass123!"}),
+            content_type="application/json",
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(r_login_skipped.status_code, 200)
+        self.assertEqual(r_login_skipped.json()["next_step"], "/onboarding")
+        self.assertFalse(r_login_skipped.json()["user"]["onboarding_completed"])
+
+        # 3. Once user selects >= 3 topics, onboarding_completed persists and future logins go to /feed
+        r_save = fresh_client.put(
+            "/api/v1/auth/onboarding-topics",
+            data=json.dumps({"topic_slugs": ["quran", "prayer", "duas"]}),
+            content_type="application/json",
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(r_save.status_code, 200)
+        self.assertTrue(r_save.json()["user"]["onboarding_completed"])
+
+        fresh_client.post("/api/v1/auth/logout", HTTP_HOST="localhost")
+        r_login_done = fresh_client.post(
+            "/api/v1/auth/login",
+            data=json.dumps({"email": user.email, "password": "SanctuaryPass123!"}),
+            content_type="application/json",
+            HTTP_HOST="localhost",
+        )
+        self.assertEqual(r_login_done.status_code, 200)
+        self.assertEqual(r_login_done.json()["next_step"], "/feed")
+        self.assertTrue(r_login_done.json()["user"]["onboarding_completed"])
+

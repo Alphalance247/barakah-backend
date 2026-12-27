@@ -3,6 +3,7 @@ Root Django Ninja API v1 instance for Barakah.
 Includes unified, structured JSON error handling (`status`, `code`, `message`, `field_errors`)
 so the frontend always receives clear, actionable error payloads.
 """
+from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.http import HttpRequest
 from ninja import NinjaAPI
@@ -18,7 +19,7 @@ api = NinjaAPI(
     version="1.0.0",
     description=(
         "Verified Islamic short-video and lecture PWA backend. "
-        "Enforces the 120-second (2-minute) clip duration cap, finite daily Fajr watch quota, "
+        "Enforces the 180-second (3-minute) clip duration cap, finite daily Fajr watch quota, "
         "and Automated Sacred Verification queue."
     ),
     urls_namespace="barakah_api_v1",
@@ -116,8 +117,8 @@ def health_check(request):
     return {
         "status": "ok",
         "service": "barakah-backend",
-        "max_clip_duration_seconds": 120,
-        "default_daily_watch_limit": 20,
+        "max_clip_duration_seconds": getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 180),
+        "default_daily_watch_limit": getattr(settings, "BARAKAH_DEFAULT_DAILY_WATCH_LIMIT", 30),
         "reset_cycle": "Fajr (05:12 AM)",
     }
 

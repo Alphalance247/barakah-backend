@@ -394,7 +394,7 @@ def get_home_feed(
     - Respects the caller's IANA timezone (`tz`) for Fajr reset boundaries.
     """
     cycle_date, reset_label = compute_current_fajr_cycle(tz)
-    max_cap = getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 120)
+    max_cap = getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 180)
     cdn_configured = bool(getattr(settings, "BARAKAH_CDN_BASE_URL", ""))
     safe_limit = max(1, min(int(limit), 20))
     clean_focus_id = focus_clip_id.strip()
@@ -443,7 +443,7 @@ def get_home_feed(
         )
     else:
         watch_session = None
-        daily_limit = getattr(settings, "BARAKAH_DEFAULT_DAILY_WATCH_LIMIT", 20)
+        daily_limit = getattr(settings, "BARAKAH_DEFAULT_DAILY_WATCH_LIMIT", 30)
         # Guests cannot invent arbitrary quotas from client query params
         extra_quota = 0
         effective_limit = daily_limit

@@ -952,7 +952,7 @@ def get_saved_watch_queue(
     clean_col_id = collection_id.strip()
     clean_filter = filter_category.strip().lower() or "all"
     clean_q = q.strip()
-    max_cap = getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 120)
+    max_cap = getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 180)
 
     collection_title = ""
     col_uuid = parse_uuid_or_none(clean_col_id) if clean_col_id else None

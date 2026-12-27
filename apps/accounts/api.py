@@ -296,6 +296,22 @@ def _clean_avatar_url(url: str | None) -> str:
     return clean_avatar_url(url)
 
 
+def _has_completed_onboarding(user: User) -> bool:
+    """
+    Returns True once the user has chosen their onboarding topics (or has
+    `onboarding_completed=True` persisted). Users who clicked 'Skip for now'
+    keep `onboarding_completed=False` and empty topics so they are prompted again.
+    """
+    if user.onboarding_completed:
+        return True
+    slugs = user.selected_topic_slugs if isinstance(user.selected_topic_slugs, list) else []
+    if len(slugs) >= 3:
+        user.onboarding_completed = True
+        user.save(update_fields=["onboarding_completed"])
+        return True
+    return False
+
+
 def _build_auth_payload(user: User) -> AuthUserPayload:
     return AuthUserPayload(
         id=str(user.id),
@@ -311,7 +327,7 @@ def _build_auth_payload(user: User) -> AuthUserPayload:
         is_email_verified=user.is_email_verified,
         is_staff=bool(user.is_staff or user.is_superuser),
         role=user.role,
-        onboarding_completed=user.onboarding_completed,
+        onboarding_completed=_has_completed_onboarding(user),
         selected_topic_slugs=list(user.selected_topic_slugs or []),
         daily_watch_limit=user.daily_watch_limit,
         notifications_enabled=bool(getattr(user, "notifications_enabled", False)),
@@ -465,9 +481,11 @@ def signup(request, response: HttpResponse, payload: SignUpInput):
 
 @auth_router.post("/verify-email")
 @rate_limit("auth_verify_email", limit=12, window_seconds=60)
-def verify_email_code(request, payload: VerifyEmailCodeInput):
+def verify_email_code(request, response: HttpResponse, payload: VerifyEmailCodeInput):
     """
-    Verifies a new user's 6-digit email verification code and marks `is_email_verified = True`.
+    Verifies a new user's 6-digit email verification code, marks `is_email_verified = True`,
+    and ensures a fresh authenticated HttpOnly session cookie is issued so the user can
+    immediately complete topic onboarding without auth errors.
     """
     user = get_optional_user(request)
     if not user and payload.email:
@@ -498,7 +516,11 @@ def verify_email_code(request, payload: VerifyEmailCodeInput):
     user.is_email_verified = True
     user.save(update_fields=["is_email_verified"])
 
-    next_step = "/feed" if user.onboarding_completed else "/onboarding"
+    django_login(request, user)
+    token = create_access_token(user)
+    _set_auth_cookie(response, token)
+
+    next_step = "/feed" if _has_completed_onboarding(user) else "/onboarding"
     return {
         "status": "verified",
         "is_email_verified": True,
@@ -575,7 +597,7 @@ def login(request, response: HttpResponse, payload: LoginInput):
                 purpose=EmailVerificationCode.Purpose.SIGNUP_VERIFY,
             )
         next_step = f"/verify-email?email={user.email}"
-    elif not user.onboarding_completed:
+    elif not _has_completed_onboarding(user):
         next_step = "/onboarding"
     else:
         next_step = "/feed"
@@ -1037,7 +1059,7 @@ def get_my_profile_items(
 @profiles_router.patch("/me/watch-limit", response=UserProfileOutput)
 @rate_limit("profile_watch_limit", limit=20, window_seconds=60)
 def update_watch_limit(request, payload: UpdateWatchLimitInput):
-    """Protected Endpoint: Updates the logged-in user's Daily Mindful Watch Limit (20, 30, or 50 clips/day) and returns the updated profile."""
+    """Protected Endpoint: Updates the logged-in user's Daily Mindful Watch Limit (30, 50, or 75 clips/day) and returns the updated profile."""
     user = require_authenticated_user(request)
     user.daily_watch_limit = payload.daily_watch_limit
     user.save(update_fields=["daily_watch_limit"])
@@ -1594,7 +1616,7 @@ def get_creator_watch_queue(
     clean_focus = focus_clip_id.strip()
     clean_tab = tab.strip().lower() or "all"
     clean_topic = topic.strip()
-    max_cap = getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 120)
+    max_cap = getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 180)
 
     current_user = get_optional_user(request)
     liked_clip_ids: set[str] = set()

@@ -1,4 +1,4 @@
-"""Domain validators for Barakah (120s / 2-minute clip limit & respectful discourse filter)."""
+"""Domain validators for Barakah (180s / 3-minute clip limit & respectful discourse filter)."""
 import re
 import uuid
 from django.conf import settings
@@ -185,13 +185,14 @@ def validate_upload_file_size(file) -> None:
 
 
 def validate_clip_duration(value: int) -> None:
-    """Enforces Barakah's 2-minute (120 seconds) cap on vertical Reels."""
-    max_seconds = getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 120)
+    """Enforces Barakah's 3-minute (180 seconds) cap on vertical Reels."""
+    max_seconds = getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 180)
     if value <= 0:
         raise ValidationError("Clip duration must be greater than 0 seconds.")
     if value > max_seconds:
+        mins, secs = divmod(int(max_seconds), 60)
         raise ValidationError(
-            f"Short clips cannot exceed {max_seconds} seconds (02:00)."
+            f"Short clips cannot exceed {max_seconds} seconds ({mins:02d}:{secs:02d})."
         )
 
 

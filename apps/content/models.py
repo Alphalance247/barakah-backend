@@ -1,6 +1,6 @@
 """
 Models for Topic, Clip (Reels, Posts, Lectures), and ClipMediaAsset.
-Enforces the 120-second (2-minute) clip duration rule and Automated Sacred Verification workflow.
+Enforces the 180-second (3-minute) clip duration rule and Automated Sacred Verification workflow.
 """
 from django.conf import settings
 from django.db import models
@@ -75,12 +75,12 @@ class UploadedMedia(TimeStampedUUIDModel):
 
 class Clip(TimeStampedUUIDModel):
     """
-    A short vertical Reel (<= 120s), Photo Post, or Lecture URL submitted to Barakah.
+    A short vertical Reel (<= 180s), Photo Post, or Lecture URL submitted to Barakah.
     Must pass verification (APPROVED) before appearing on public Explore/Library feeds.
     """
 
     class FormatChoices(models.TextChoices):
-        REEL = "REEL", "Vertical Reel (<= 120s)"
+        REEL = "REEL", "Vertical Reel (<= 180s)"
         POST = "POST", "Photo / Carousel Post"
         LECTURE_URL = "LECTURE_URL", "Verified Lecture URL"
 
@@ -110,7 +110,7 @@ class Clip(TimeStampedUUIDModel):
     title = models.CharField(max_length=200, blank=True, default="")
     caption = models.TextField(max_length=1000)
 
-    # Media & Duration (120s max enforced on Reels) — FileFields upload straight to S3 / CloudFront
+    # Media & Duration (180s max enforced on Reels) — FileFields upload straight to S3 / CloudFront
     video_file = models.FileField(
         upload_to="videos/%Y/%m/",
         validators=[validate_upload_file_size],
@@ -131,7 +131,7 @@ class Clip(TimeStampedUUIDModel):
     duration_seconds = models.PositiveSmallIntegerField(
         default=60,
         validators=[validate_clip_duration],
-        help_text="Strictly capped at 120 seconds (02:00) for vertical feed Reels.",
+        help_text="Strictly capped at 180 seconds (03:00) for vertical feed Reels.",
     )
 
     # Islamic Context & References (Step 2 of Upload Flow & Library Discovery)

@@ -31,7 +31,7 @@ class FeedClipSchema(Schema):
     is_reshared: bool = False
     is_following: bool = False
     duration_seconds: int
-    max_duration_seconds: int = 120
+    max_duration_seconds: int = 180
 
 
 class FiniteFeedResponse(Schema):
@@ -53,6 +53,6 @@ class FiniteFeedResponse(Schema):
     is_caught_up: bool
     fajr_cycle_date: str
     cdn_enabled: bool
-    max_clip_duration_seconds: int = 120
+    max_clip_duration_seconds: int = 180
     reset_time_label: str
     clips: list[FeedClipSchema]

@@ -91,7 +91,7 @@ def verify_submission(clip_id: str) -> ModerationRun | None:
             bool(uploads) and uploads[0].media_type == "image"
         )
 
-        # ── S1: File checks (EXIF strip, ffprobe, auto-trim <=120s, SHA-256) ──────────────
+        # ── S1: File checks (EXIF strip, ffprobe, auto-trim <=180s, SHA-256) ──────────────
         set_step(clip, "file_check")
         if not uploads:
             mark_technical_error(clip, "No uploaded media files attached to this submission.")
@@ -109,7 +109,8 @@ def verify_submission(clip_id: str) -> ModerationRun | None:
 
         # Store server-measured duration for videos (fixes G2: never trust client-claimed duration)
         if not is_image_post and uploads[0].duration_ms:
-            measured_secs = max(1, min(120, int(round(uploads[0].duration_ms / 1000))))
+            max_seconds = int(getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 180))
+            measured_secs = max(1, min(max_seconds, int(round(uploads[0].duration_ms / 1000))))
             Clip.objects.filter(id=clip.id).update(duration_seconds=measured_secs)
             clip.duration_seconds = measured_secs
 

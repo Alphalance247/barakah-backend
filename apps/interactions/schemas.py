@@ -90,7 +90,7 @@ class SavedReelItemSchema(Schema):
     image_url: str
     video_url: str
     alt: str
-    duration_seconds: int = 120
+    duration_seconds: int = 180
 
 
 class NextReflectionReminderSchema(Schema):
