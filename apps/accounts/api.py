@@ -62,6 +62,8 @@ from .models import (
 from .schemas import (
     SignUpInput,
     LoginInput,
+    GoogleAuthInput,
+    GoogleConfigOutput,
     ForgotPasswordInput,
     VerifyEmailCodeInput,
     ResendVerificationInput,
@@ -609,6 +611,218 @@ def login(request, response: HttpResponse, payload: LoginInput):
 
     return AuthSuccessOutput(
         status="authenticated",
+        next_step=next_step,
+        access_token="",
+        user=_build_auth_payload(user),
+    )
+
+
+def _is_allowed_google_redirect_uri(redirect_uri: str) -> bool:
+    """
+    Strictly validates the OAuth callback `redirect_uri` against configured frontend origins
+    and our exact `/auth/google/callback` route to prevent open-redirect / token-theft attacks.
+    """
+    clean = (redirect_uri or "").strip()
+    if not clean:
+        return False
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    if parsed.path.rstrip("/") != "/auth/google/callback":
+        return False
+    origin = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+    allowed = {
+        o.strip().rstrip("/")
+        for o in getattr(settings, "GOOGLE_OAUTH_ALLOWED_ORIGINS", [])
+        if o and o.strip()
+    }
+    for cors_origin in getattr(settings, "CORS_ALLOWED_ORIGINS", []):
+        if cors_origin and str(cors_origin).strip():
+            allowed.add(str(cors_origin).strip().rstrip("/"))
+    if settings.DEBUG:
+        allowed.update({"http://localhost:3000", "http://127.0.0.1:3000"})
+    return origin in allowed
+
+
+def _exchange_and_verify_google_code(
+    *,
+    code: str,
+    code_verifier: str,
+    redirect_uri: str,
+    client_id: str,
+    client_secret: str,
+) -> dict:
+    """
+    Exchanges a single-use Google OAuth authorization code (+ PKCE verifier) server-to-server
+    with Google's token endpoint and cryptographically verifies the returned OIDC ID token.
+    """
+    import requests
+    from google.auth.transport import requests as google_requests
+    from google.oauth2 import id_token as google_id_token
+
+    token_resp = requests.post(
+        "https://oauth2.googleapis.com/token",
+        data={
+            "code": code,
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "redirect_uri": redirect_uri,
+            "grant_type": "authorization_code",
+            "code_verifier": code_verifier,
+        },
+        timeout=15,
+    )
+    if token_resp.status_code != 200:
+        logger.warning(
+            "Google OAuth token exchange failed (status=%s)", token_resp.status_code
+        )
+        raise StructuredAPIError(
+            status_code=401,
+            code="GOOGLE_TOKEN_EXCHANGE_FAILED",
+            message="Could not complete Google sign-in. Please try again.",
+        )
+
+    token_data = token_resp.json()
+    raw_id_token = (token_data.get("id_token") or "").strip()
+    if not raw_id_token:
+        raise StructuredAPIError(
+            status_code=401,
+            code="GOOGLE_ID_TOKEN_MISSING",
+            message="Google did not return a valid identity token. Please try again.",
+        )
+
+    try:
+        claims = google_id_token.verify_oauth2_token(
+            raw_id_token,
+            google_requests.Request(),
+            client_id,
+        )
+    except Exception as exc:
+        logger.warning("Google ID token verification failed: %s", exc)
+        raise StructuredAPIError(
+            status_code=401,
+            code="INVALID_GOOGLE_TOKEN",
+            message="Google sign-in verification failed. Please try again.",
+        )
+
+    if claims.get("iss") not in ("accounts.google.com", "https://accounts.google.com"):
+        raise StructuredAPIError(
+            status_code=401,
+            code="INVALID_GOOGLE_ISSUER",
+            message="Invalid Google token issuer.",
+        )
+    return dict(claims)
+
+
+@auth_router.get("/google/config", response=GoogleConfigOutput)
+def get_google_oauth_config(request):
+    """Returns the public Google OAuth Client ID (never the secret) so the frontend stays synced."""
+    client_id = getattr(settings, "GOOGLE_OAUTH_CLIENT_ID", "").strip()
+    client_secret = getattr(settings, "GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+    enabled = bool(client_id and client_secret)
+    return GoogleConfigOutput(
+        enabled=enabled,
+        client_id=client_id if enabled else "",
+    )
+
+
+@auth_router.post("/google", response=AuthSuccessOutput)
+@rate_limit("auth_google", limit=15, window_seconds=60)
+def google_oauth_login(request, response: HttpResponse, payload: GoogleAuthInput):
+    """
+    Completes Google OAuth 2.0 Authorization Code + PKCE sign-in/sign-up.
+    Links existing accounts by verified Google `sub` or email, or creates a new verified
+    Barakah account and issues the standard HttpOnly session cookie.
+    """
+    client_id = getattr(settings, "GOOGLE_OAUTH_CLIENT_ID", "").strip()
+    client_secret = getattr(settings, "GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+    if not client_id or not client_secret:
+        raise StructuredAPIError(
+            status_code=503,
+            code="GOOGLE_AUTH_NOT_CONFIGURED",
+            message="Continue with Google is not configured on this server yet. Please use email sign-in or add GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET.",
+        )
+
+    clean_redirect = payload.redirect_uri.strip()
+    if not _is_allowed_google_redirect_uri(clean_redirect):
+        raise StructuredAPIError(
+            status_code=400,
+            code="INVALID_REDIRECT_URI",
+            message="Invalid Google sign-in callback URL.",
+        )
+
+    claims = _exchange_and_verify_google_code(
+        code=payload.code.strip(),
+        code_verifier=payload.code_verifier.strip(),
+        redirect_uri=clean_redirect,
+        client_id=client_id,
+        client_secret=client_secret,
+    )
+
+    google_sub = str(claims.get("sub") or "").strip()
+    normalized_email = str(claims.get("email") or "").lower().strip()
+    email_verified = bool(claims.get("email_verified"))
+    google_name = str(claims.get("name") or "").strip()
+    google_picture = clean_avatar_url(str(claims.get("picture") or "").strip())
+
+    if not google_sub or not normalized_email or not email_verified:
+        raise StructuredAPIError(
+            status_code=400,
+            code="GOOGLE_EMAIL_UNVERIFIED",
+            message="Your Google account must have a verified email address to sign in to Barakah.",
+        )
+
+    user = User.objects.filter(google_sub=google_sub).first()
+    if not user:
+        user = User.objects.filter(email__iexact=normalized_email).first()
+
+    created = False
+    if user:
+        if not user.is_active:
+            raise StructuredAPIError(
+                status_code=403,
+                code="ACCOUNT_DISABLED",
+                message="This account is currently disabled. Please contact support.",
+            )
+        update_fields: list[str] = []
+        if not user.google_sub:
+            user.google_sub = google_sub
+            update_fields.append("google_sub")
+        if not user.is_email_verified:
+            user.is_email_verified = True
+            update_fields.append("is_email_verified")
+        if not (user.avatar_url or "").strip() and google_picture:
+            user.avatar_url = google_picture
+            update_fields.append("avatar_url")
+        if update_fields:
+            user.save(update_fields=update_fields)
+    else:
+        display_name = google_name or normalized_email.split("@")[0].replace(".", " ").title()
+        if len(display_name) < 2:
+            display_name = "Barakah Member"
+        username = _generate_unique_username(normalized_email, display_name)
+        user = User(
+            username=username,
+            email=normalized_email,
+            full_name=display_name[:150],
+            country_code=(payload.country or "").strip()[:10] or "NG",
+            google_sub=google_sub,
+            is_email_verified=True,
+            onboarding_completed=False,
+            avatar_url=google_picture,
+            bio="Seeking beneficial Islamic reminders and daily tranquility.",
+        )
+        user.set_unusable_password()
+        user.save()
+        created = True
+
+    django_login(request, user, backend="django.contrib.auth.backends.ModelBackend")
+    token = create_access_token(user)
+    _set_auth_cookie(response, token)
+
+    next_step = "/feed" if _has_completed_onboarding(user) else "/onboarding"
+    return AuthSuccessOutput(
+        status="created" if created else "authenticated",
         next_step=next_step,
         access_token="",
         user=_build_auth_payload(user),

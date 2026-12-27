@@ -689,3 +689,105 @@ class BrevoEmailDeliveryTests(TestCase):
         self.assertEqual(r_login_done.json()["next_step"], "/feed")
         self.assertTrue(r_login_done.json()["user"]["onboarding_completed"])
 
+    def test_google_oauth_creates_new_verified_user_and_links_existing_user(self):
+        from unittest.mock import patch
+        from django.test import override_settings
+
+        verifier = "a" * 64
+        with override_settings(
+            GOOGLE_OAUTH_CLIENT_ID="test-google-client.apps.googleusercontent.com",
+            GOOGLE_OAUTH_CLIENT_SECRET="test-google-secret",
+            GOOGLE_OAUTH_ALLOWED_ORIGINS=["http://localhost:3000", "https://barakah-i.vercel.app"],
+        ):
+            # 1. Config endpoint exposes client_id (never secret)
+            cfg = self.client.get("/api/v1/auth/google/config", HTTP_HOST="localhost")
+            self.assertEqual(cfg.status_code, 200)
+            self.assertEqual(
+                cfg.json(),
+                {
+                    "enabled": True,
+                    "client_id": "test-google-client.apps.googleusercontent.com",
+                },
+            )
+
+            # 2. Evil redirect URI is rejected before contacting Google
+            bad_redir = self.client.post(
+                "/api/v1/auth/google",
+                data=json.dumps(
+                    {
+                        "code": "fake-code-1234",
+                        "code_verifier": verifier,
+                        "redirect_uri": "https://evil.example.com/auth/google/callback",
+                    }
+                ),
+                content_type="application/json",
+                HTTP_HOST="localhost",
+            )
+            self.assertEqual(bad_redir.status_code, 400)
+            self.assertEqual(bad_redir.json()["code"], "INVALID_REDIRECT_URI")
+
+            # 3. Brand-new Google user is auto-verified and routed to /onboarding
+            with patch(
+                "apps.accounts.api._exchange_and_verify_google_code",
+                return_value={
+                    "sub": "google-sub-999001",
+                    "email": "aminah.google@example.com",
+                    "email_verified": True,
+                    "name": "Aminah Al-Mansoor",
+                    "picture": "https://lh3.googleusercontent.com/a/valid-photo=s96-c",
+                },
+            ):
+                r_new = self.client.post(
+                    "/api/v1/auth/google",
+                    data=json.dumps(
+                        {
+                            "code": "valid-auth-code",
+                            "code_verifier": verifier,
+                            "redirect_uri": "https://barakah-i.vercel.app/auth/google/callback",
+                        }
+                    ),
+                    content_type="application/json",
+                    HTTP_HOST="localhost",
+                )
+            self.assertEqual(r_new.status_code, 200)
+            d_new = r_new.json()
+            self.assertEqual(d_new["status"], "created")
+            self.assertEqual(d_new["next_step"], "/onboarding")
+            self.assertTrue(d_new["user"]["is_email_verified"])
+            self.assertFalse(d_new["user"]["onboarding_completed"])
+            self.assertIn("barakah_http_token", r_new.cookies)
+
+            # 4. Complete onboarding, then sign in with Google again -> routes straight to /feed
+            created_user = User.objects.get(email="aminah.google@example.com")
+            self.assertEqual(created_user.google_sub, "google-sub-999001")
+            self.assertFalse(created_user.has_usable_password())
+            created_user.onboarding_completed = True
+            created_user.selected_topic_slugs = ["quran", "duas", "seerah"]
+            created_user.save(update_fields=["onboarding_completed", "selected_topic_slugs"])
+
+            with patch(
+                "apps.accounts.api._exchange_and_verify_google_code",
+                return_value={
+                    "sub": "google-sub-999001",
+                    "email": "aminah.google@example.com",
+                    "email_verified": True,
+                    "name": "Aminah Al-Mansoor",
+                },
+            ):
+                r_return = self.client.post(
+                    "/api/v1/auth/google",
+                    data=json.dumps(
+                        {
+                            "code": "valid-auth-code-2",
+                            "code_verifier": verifier,
+                            "redirect_uri": "http://localhost:3000/auth/google/callback",
+                        }
+                    ),
+                    content_type="application/json",
+                    HTTP_HOST="localhost",
+                )
+            self.assertEqual(r_return.status_code, 200)
+            self.assertEqual(r_return.json()["status"], "authenticated")
+            self.assertEqual(r_return.json()["next_step"], "/feed")
+
+

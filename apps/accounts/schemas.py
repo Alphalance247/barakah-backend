@@ -17,6 +17,18 @@ class LoginInput(Schema):
     password: str
 
 
+class GoogleAuthInput(Schema):
+    code: str = Field(..., min_length=4, max_length=2048)
+    code_verifier: str = Field(..., min_length=43, max_length=128)
+    redirect_uri: str = Field(..., min_length=10, max_length=500)
+    country: str = Field(default="", max_length=10)
+
+
+class GoogleConfigOutput(Schema):
+    enabled: bool
+    client_id: str = ""
+
+
 class ForgotPasswordInput(Schema):
     email: EmailStr
 

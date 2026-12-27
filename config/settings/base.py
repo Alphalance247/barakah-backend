@@ -244,6 +244,18 @@ S3_STORAGE_ENABLED = bool(
 
 # Google Gemini Automated Content Verification
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+
+# Google OAuth 2.0 ("Continue with Google" Authorization Code + PKCE)
+GOOGLE_OAUTH_CLIENT_ID = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+GOOGLE_OAUTH_CLIENT_SECRET = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+GOOGLE_OAUTH_ALLOWED_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv(
+        "GOOGLE_OAUTH_ALLOWED_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000,https://barakah-i.vercel.app",
+    ).split(",")
+    if origin.strip()
+]
 GEMINI_MODEL_PRIMARY = os.getenv("GEMINI_MODEL_PRIMARY", "gemini-3.5-flash-lite").strip()
 GEMINI_MODEL_ESCALATION = os.getenv("GEMINI_MODEL_ESCALATION", "gemini-3.5-flash").strip()
 GEMINI_API_TIER = os.getenv("GEMINI_API_TIER", "free").strip().lower()

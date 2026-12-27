@@ -74,6 +74,13 @@ class User(AbstractUser):
         db_index=True,
         help_text="True once the user verifies their email with the 6-digit code.",
     )
+    google_sub = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text="Verified Google OAuth subject identifier (`sub`) when linked with Continue with Google.",
+    )
     onboarding_completed = models.BooleanField(default=False)
     selected_topic_slugs = models.JSONField(default=list, blank=True)
     notifications_enabled = models.BooleanField(default=False)
