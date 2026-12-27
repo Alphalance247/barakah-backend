@@ -696,6 +696,7 @@ def _exchange_and_verify_google_code(
             raw_id_token,
             google_requests.Request(),
             client_id,
+            clock_skew_in_seconds=30,
         )
     except Exception as exc:
         logger.warning("Google ID token verification failed: %s", exc)
