@@ -8,19 +8,28 @@ import hashlib
 import io
 import json
 import logging
+import mimetypes
 from pathlib import Path
 import random
 import shutil
 import subprocess
 import tempfile
+import threading
 from typing import Literal
 
 from django.conf import settings
 from django.core.files.base import ContentFile
+from django.core.files.storage import default_storage
+from django.db import close_old_connections
 from PIL import Image, ImageOps
 
 from apps.content.models import UploadedMedia
 from apps.moderation.services import get_quarantine_storage, read_quarantine_bytes
+
+# Ensure S3/CloudFront always receives exact MIME types for HLS manifests, TS segments, and WebP thumbnails
+mimetypes.add_type("application/vnd.apple.mpegurl", ".m3u8")
+mimetypes.add_type("video/mp2t", ".ts")
+mimetypes.add_type("image/webp", ".webp")
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +38,9 @@ IMAGE_JPEG_QUALITY = 88
 VIDEO_NORMALIZE_CRF = 22
 VIDEO_NORMALIZE_PRESET = "veryfast"
 VIDEO_POSTER_MAX_SIDE_PX = 1080
+GRID_THUMBNAIL_MAX_WIDTH_PX = 480
+GRID_THUMBNAIL_WEBP_QUALITY = 80
+HLS_SEGMENT_SECONDS = 2
 AI_FRAME_MAX_SIDE_PX = 512
 MAX_AI_FRAMES = 30
 PHASH_DEDUP_BITS = 6
@@ -174,6 +186,292 @@ def extract_video_poster_bytes(
                 logger.warning("ffmpeg poster extraction failed", exc_info=True)
                 return None
     return None
+
+
+def make_webp_thumbnail_bytes(
+    image_bytes: bytes,
+    *,
+    max_width: int = GRID_THUMBNAIL_MAX_WIDTH_PX,
+    quality: int = GRID_THUMBNAIL_WEBP_QUALITY,
+) -> bytes | None:
+    """
+    Converts any poster/photo bytes into a lightweight (~15–30 KB) 480px WebP thumbnail
+    for instant 60/120fps scrolling across Library, Saved, and Profile grids.
+    """
+    if not image_bytes:
+        return None
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGB")
+            elif img.mode == "RGBA":
+                bg = Image.new("RGB", img.size, (15, 25, 22))
+                bg.paste(img, mask=img.split()[-1])
+                img = bg
+            w, h = img.size
+            if w > max_width:
+                new_h = max(1, int(round(h * (max_width / float(w)))))
+                img = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="WEBP", quality=quality, method=4)
+            data = buf.getvalue()
+            return data if data else None
+    except Exception:
+        logger.warning("WebP thumbnail generation failed", exc_info=True)
+        return None
+
+
+def _build_hls_ladder(width: int, height: int) -> list[dict]:
+    """
+    Builds an adaptive multi-bitrate HLS ladder tailored to the source orientation & resolution
+    without ever upscaling. Tier 0 (480p) is ALWAYS listed first in `master.m3u8` so mobile
+    players start on a tiny ~200 KB first chunk in < 200ms before stepping up to 720p/1080p.
+    """
+    is_landscape = width >= height
+    short_side = min(width, height) if (width > 0 and height > 0) else 720
+
+    tiers: list[dict] = [
+        {
+            "name": "v0",
+            "short_side": 480,
+            "v_bitrate": "900k",
+            "maxrate": "1100k",
+            "bufsize": "1800k",
+            "a_bitrate": "96k",
+            "bandwidth": 1150000,
+        }
+    ]
+    if short_side >= 680:
+        tiers.append(
+            {
+                "name": "v1",
+                "short_side": 720,
+                "v_bitrate": "2200k",
+                "maxrate": "2600k",
+                "bufsize": "4400k",
+                "a_bitrate": "128k",
+                "bandwidth": 2600000,
+            }
+        )
+    if short_side >= 1000:
+        tiers.append(
+            {
+                "name": "v2",
+                "short_side": 1080,
+                "v_bitrate": "4200k",
+                "maxrate": "4800k",
+                "bufsize": "8400k",
+                "a_bitrate": "128k",
+                "bandwidth": 4800000,
+            }
+        )
+
+    for tier in tiers:
+        target_short = min(tier["short_side"], short_side) if short_side > 0 else tier["short_side"]
+        if is_landscape:
+            out_h = max(2, (target_short // 2) * 2)
+            out_w = max(2, (int(round(out_h * (width / max(1, height)))) // 2) * 2) if width > 0 else 854
+            scale_expr = (
+                f"scale=-2:'min({target_short},ih)':force_original_aspect_ratio=decrease,"
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+            )
+        else:
+            out_w = max(2, (target_short // 2) * 2)
+            out_h = max(2, (int(round(out_w * (height / max(1, width)))) // 2) * 2) if height > 0 else 854
+            scale_expr = (
+                f"scale='min({target_short},iw)':-2:force_original_aspect_ratio=decrease,"
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+            )
+        tier["resolution"] = f"{out_w}x{out_h}"
+        tier["scale_expr"] = scale_expr
+
+    return tiers
+
+
+def package_hls_to_storage(
+    video_bytes: bytes,
+    *,
+    clip_id: str,
+    suffix: str = ".mp4",
+) -> str:
+    """
+    Encodes a video into a multi-bitrate HLS VOD package (480p + 720p + 1080p, 2-second TS segments),
+    uploads all segments & playlists under `hls/<clip_id>/` in `default_storage` (S3/CloudFront or local),
+    and returns the public URL to `master.m3u8`. Returns `""` safely if ffmpeg is unavailable or fails.
+    """
+    if not getattr(settings, "BARAKAH_HLS_ENABLED", True):
+        return ""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin or not video_bytes:
+        return ""
+
+    max_seconds = int(getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 180))
+    hls_prefix = f"hls/{clip_id}"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        src_path = tmp / f"src{suffix or '.mp4'}"
+        src_path.write_bytes(video_bytes)
+
+        width, height, has_audio = 720, 1280, True
+        if shutil.which("ffprobe"):
+            probe = _run_ffprobe(str(src_path))
+            if probe and probe.get("streams"):
+                vstreams = [s for s in probe["streams"] if s.get("codec_type") == "video"]
+                astreams = [s for s in probe["streams"] if s.get("codec_type") == "audio"]
+                if vstreams:
+                    width = int(vstreams[0].get("width") or 720)
+                    height = int(vstreams[0].get("height") or 1280)
+                has_audio = bool(astreams)
+
+        ladder = _build_hls_ladder(width, height)
+        master_lines = ["#EXTM3U", "#EXT-X-VERSION:3"]
+        succeeded_tiers: list[dict] = []
+
+        for tier in ladder:
+            tier_dir = tmp / tier["name"]
+            tier_dir.mkdir(parents=True, exist_ok=True)
+            playlist_path = tier_dir / "prog.m3u8"
+            seg_pattern = str(tier_dir / "seg_%03d.ts")
+
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(src_path),
+                "-t",
+                str(max_seconds),
+                "-map",
+                "0:v:0",
+                "-vf",
+                tier["scale_expr"],
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                "main" if tier["short_side"] <= 480 else "high",
+                "-level",
+                "4.0" if tier["short_side"] <= 720 else "4.1",
+                "-pix_fmt",
+                "yuv420p",
+                "-b:v",
+                tier["v_bitrate"],
+                "-maxrate",
+                tier["maxrate"],
+                "-bufsize",
+                tier["bufsize"],
+                "-preset",
+                "veryfast",
+                "-g",
+                "48",
+                "-keyint_min",
+                "48",
+                "-sc_threshold",
+                "0",
+            ]
+            if has_audio:
+                cmd.extend(
+                    [
+                        "-map",
+                        "0:a:0?",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        tier["a_bitrate"],
+                        "-ar",
+                        "48000",
+                    ]
+                )
+            else:
+                cmd.append("-an")
+
+            cmd.extend(
+                [
+                    "-f",
+                    "hls",
+                    "-hls_time",
+                    str(HLS_SEGMENT_SECONDS),
+                    "-hls_playlist_type",
+                    "vod",
+                    "-hls_flags",
+                    "independent_segments",
+                    "-hls_segment_filename",
+                    seg_pattern,
+                    str(playlist_path),
+                ]
+            )
+            res = subprocess.run(cmd, capture_output=True, timeout=240, check=False)
+            if res.returncode == 0 and playlist_path.is_file() and playlist_path.stat().st_size > 0:
+                succeeded_tiers.append(tier)
+                master_lines.append(
+                    f'#EXT-X-STREAM-INF:BANDWIDTH={tier["bandwidth"]},RESOLUTION={tier["resolution"]}'
+                )
+                master_lines.append(f'{tier["name"]}/prog.m3u8')
+
+        if not succeeded_tiers:
+            return ""
+
+        for tier in succeeded_tiers:
+            tier_dir = tmp / tier["name"]
+            for file_path in sorted(tier_dir.iterdir()):
+                if not file_path.is_file():
+                    continue
+                storage_key = f"{hls_prefix}/{tier['name']}/{file_path.name}"
+                if default_storage.exists(storage_key):
+                    default_storage.delete(storage_key)
+                default_storage.save(storage_key, ContentFile(file_path.read_bytes()))
+
+        master_content = ("\n".join(master_lines) + "\n").encode("utf-8")
+        master_key = f"{hls_prefix}/master.m3u8"
+        if default_storage.exists(master_key):
+            default_storage.delete(master_key)
+        saved_master_key = default_storage.save(master_key, ContentFile(master_content))
+        return default_storage.url(saved_master_key)
+
+
+def enqueue_hls_packaging(clip_id: str, video_bytes: bytes, suffix: str = ".mp4") -> None:
+    """
+    Runs multi-bitrate HLS packaging asynchronously after publish commits so publishing
+    stays instant while the clip upgrades from MP4 to adaptive HLS within seconds.
+    Skipped automatically during synchronous test runs (`MODERATION_SYNC_MODE=True`).
+    """
+    if not getattr(settings, "BARAKAH_HLS_ENABLED", True):
+        return
+    if getattr(settings, "MODERATION_SYNC_MODE", False):
+        return
+    if not shutil.which("ffmpeg") or not video_bytes:
+        return
+
+    def _worker():
+        from apps.content.models import Clip
+
+        close_old_connections()
+        try:
+            manifest_url = package_hls_to_storage(
+                video_bytes, clip_id=str(clip_id), suffix=suffix
+            )
+            if manifest_url:
+                Clip.objects.filter(id=clip_id).update(hls_manifest_url=manifest_url)
+                logger.info(
+                    "HLS adaptive manifest packaged for clip %s -> %s",
+                    clip_id,
+                    manifest_url,
+                )
+        except Exception:
+            logger.warning(
+                "Background HLS packaging failed for clip %s; MP4 fallback remains active",
+                clip_id,
+                exc_info=True,
+            )
+        finally:
+            close_old_connections()
+
+    t = threading.Thread(
+        target=_worker,
+        name=f"barakah-hls-{str(clip_id)[:8]}",
+        daemon=True,
+    )
+    t.start()
 
 
 def _normalize_video_with_ffmpeg(

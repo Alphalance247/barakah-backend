@@ -16,11 +16,16 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.storage import default_storage
 from django.core.mail import send_mail
 from django.db import IntegrityError, transaction
-from django.db.models import F
+from django.db.models import F, Max
 from django.http import HttpRequest, HttpResponse
 from django.utils import timezone
 from ninja import File, Router, UploadedFile
-from apps.common.cdn import resolve_cdn_poster_url, resolve_cdn_video_url
+from apps.common.cdn import (
+    resolve_cdn_hls_url,
+    resolve_cdn_poster_url,
+    resolve_cdn_thumbnail_url,
+    resolve_cdn_video_url,
+)
 from apps.common.ratelimit import enforce_rate_limit, rate_limit
 from apps.common.validators import (
     MAX_AVATAR_FILE_BYTES,
@@ -856,7 +861,7 @@ def _serialize_my_profile_tab_page(
                 id=str(c.id),
                 tab="lectures",
                 title=c.title or c.caption[:60],
-                image_url=resolve_cdn_poster_url(c.resolved_poster_url),
+                image_url=resolve_cdn_thumbnail_url(c.resolved_thumbnail_url, c.resolved_poster_url),
                 video_url=resolve_cdn_video_url(c.resolved_video_url, request=request),
                 alt=f"{c.title} preview",
                 top_badge_label="Verified",
@@ -870,28 +875,23 @@ def _serialize_my_profile_tab_page(
             for c in batch
         ]
     elif clean_tab == "saved":
-        # Distinct saved clips ordered by most recently bookmarked
-        saved_qs = (
-            SavedClip.objects.filter(user=user)
-            .select_related("clip")
-            .order_by("-created_at")
+        # SQL-level distinct saved clip pagination (scales cleanly to 100k+ saved clips)
+        saved_base = SavedClip.objects.filter(user=user)
+        total_count = saved_base.values("clip_id").distinct().count()
+        page_rows = list(
+            saved_base.values("clip_id")
+            .annotate(latest_saved=Max("created_at"))
+            .order_by("-latest_saved")[safe_offset : safe_offset + safe_limit]
         )
-        seen_ids: set[str] = set()
-        deduped_clips: list[Clip] = []
-        for sc in saved_qs:
-            cid = str(sc.clip_id)
-            if cid in seen_ids:
-                continue
-            seen_ids.add(cid)
-            deduped_clips.append(sc.clip)
-        total_count = len(deduped_clips)
-        batch = deduped_clips[safe_offset : safe_offset + safe_limit]
+        page_ids = [r["clip_id"] for r in page_rows]
+        clips_by_id = {c.id: c for c in Clip.objects.filter(id__in=page_ids)}
+        batch = [clips_by_id[cid] for cid in page_ids if cid in clips_by_id]
         cards = [
             ProfileMediaCardSchema(
                 id=str(c.id),
                 tab="saved",
                 title=c.title or c.caption[:60],
-                image_url=resolve_cdn_poster_url(c.resolved_poster_url),
+                image_url=resolve_cdn_thumbnail_url(c.resolved_thumbnail_url, c.resolved_poster_url),
                 video_url=resolve_cdn_video_url(c.resolved_video_url, request=request),
                 alt=f"{c.title} saved preview",
                 top_badge_label="Verified",
@@ -926,7 +926,7 @@ def _serialize_my_profile_tab_page(
                 id=str(pc.id),
                 tab="submissions",
                 title=pc.title or pc.caption[:60],
-                image_url=resolve_cdn_poster_url(pc.resolved_poster_url),
+                image_url=resolve_cdn_thumbnail_url(pc.resolved_thumbnail_url, pc.resolved_poster_url),
                 video_url=resolve_cdn_video_url(pc.resolved_video_url, request=request),
                 alt=pc.title,
                 top_badge_label=status_chip_map.get(
@@ -1542,7 +1542,7 @@ def get_public_creator_profile(
                 views=_format_compact_views(clip.views_count),
                 views_count=clip.views_count,
                 likes_count=clip.likes_count,
-                image_url=resolve_cdn_poster_url(clip.resolved_poster_url),
+                image_url=resolve_cdn_thumbnail_url(clip.resolved_thumbnail_url, clip.resolved_poster_url),
                 video_url=resolve_cdn_video_url(clip.resolved_video_url, request=request),
                 created_at_iso=clip.created_at.isoformat(),
             )
@@ -1712,6 +1712,7 @@ def get_creator_watch_queue(
                 title=clip.title or clip.caption[:60],
                 video_src=resolved_video,
                 cdn_video_src=resolved_video,
+                hls_url=resolve_cdn_hls_url(clip.resolved_hls_url, request=request),
                 poster_url=resolve_cdn_poster_url(clip.resolved_poster_url),
                 scholar=creator_display,
                 scholar_slug=creator.username,

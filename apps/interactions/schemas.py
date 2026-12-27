@@ -110,6 +110,8 @@ class SavedOverviewResponseSchema(Schema):
     next_reflection_reminder: NextReflectionReminderSchema
     collections: list[SavedCollectionItemSchema]
     saved_reels: list[SavedReelItemSchema]
+    has_more: bool = False
+    next_offset: int | None = None
 
 
 class SavedWatchResponseSchema(Schema):

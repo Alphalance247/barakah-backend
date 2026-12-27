@@ -9,6 +9,7 @@ class FeedClipSchema(Schema):
     title: str
     video_src: str
     cdn_video_src: str
+    hls_url: str = ""
     poster_url: str
     scholar: str
     scholar_slug: str

@@ -5,14 +5,19 @@ Zero dummy thumbnails or pre-fabricated items: returns strictly what the authent
 import uuid
 from django.conf import settings
 from django.db import IntegrityError, transaction
-from django.db.models import F, Prefetch, Q
+from django.db.models import F, Max, Prefetch, Q
 from django.http import HttpRequest
 from django.utils import timezone
 from ninja import Router
 from apps.accounts.api import StructuredAPIError
 from apps.accounts.auth import get_optional_user, require_authenticated_user
 from apps.accounts.models import CreatorFollow, User
-from apps.common.cdn import resolve_cdn_poster_url, resolve_cdn_video_url
+from apps.common.cdn import (
+    resolve_cdn_hls_url,
+    resolve_cdn_poster_url,
+    resolve_cdn_thumbnail_url,
+    resolve_cdn_video_url,
+)
 from apps.common.ratelimit import rate_limit
 from apps.common.realtime import get_events_since, publish_realtime_event
 from apps.common.validators import clean_avatar_url, contains_profanity, parse_uuid_or_none
@@ -88,30 +93,33 @@ def _serialize_collection(
     request: HttpRequest | None = None,
 ) -> SavedCollectionItemSchema:
     """
-    Serializes a user's private Collection using ONLY the real clips saved inside that collection.
-    Never injects fake stock thumbnails or fake clip counts.
+    Serializes a user's private Collection using SQL counts and ONLY the top 4 clip thumbnails
+    (never scans thousands of items or forces <video> covers on the client).
     """
-    col_saved = list(
-        SavedClip.objects.filter(user=col.owner, collection=col)
-        .select_related("clip")
-        .order_by("-created_at")
+    col_qs = SavedClip.objects.filter(user=col.owner, collection=col)
+    real_count = col_qs.values("clip_id").distinct().count()
+    preview_items = list(
+        col_qs.select_related("clip").order_by("-created_at")[:12]
     )
     seen_cids: set[str] = set()
     real_thumbs: list[str] = []
     real_videos: list[str] = []
-    for item in col_saved:
+    for item in preview_items:
         cid = str(item.clip_id)
         if cid in seen_cids:
             continue
         seen_cids.add(cid)
-        poster = resolve_cdn_poster_url(item.clip.resolved_poster_url)
+        thumb = resolve_cdn_thumbnail_url(
+            item.clip.resolved_thumbnail_url, item.clip.resolved_poster_url
+        )
         vid = resolve_cdn_video_url(item.clip.resolved_video_url, request=request)
-        if poster:
-            real_thumbs.append(poster)
+        if thumb:
+            real_thumbs.append(thumb)
         if vid:
             real_videos.append(vid)
+        if len(real_thumbs) >= 4 and len(real_videos) >= 4:
+            break
 
-    real_count = len(seen_cids)
     if col.clips_count != real_count:
         Collection.objects.filter(id=col.id).update(clips_count=real_count)
 
@@ -159,7 +167,9 @@ def _serialize_saved_clip(
         top_right_icon="play_circle",
         meta_icon="schedule",
         meta_label=_format_duration_mmss(clip.duration_seconds),
-        image_url=resolve_cdn_poster_url(clip.resolved_poster_url),
+        image_url=resolve_cdn_thumbnail_url(
+            clip.resolved_thumbnail_url, clip.resolved_poster_url
+        ),
         video_url=resolve_cdn_video_url(clip.resolved_video_url, request=request),
         alt=f"{clip.title} uploaded by {uploader_name}",
         duration_seconds=clip.duration_seconds,
@@ -808,6 +818,9 @@ def report_comment(request: HttpRequest, comment_id: str):
     }
 
 
+SAVED_REELS_PAGE_SIZE = 6
+
+
 @saved_router.get("", response=SavedOverviewResponseSchema)
 @saved_router.get("/", response=SavedOverviewResponseSchema)
 @rate_limit("saved_read", limit=60, window_seconds=60)
@@ -816,12 +829,13 @@ def list_saved_and_collections(
     filter_category: str = "all",
     collection_id: str = "",
     q: str = "",
-    limit: int = 30,
+    limit: int = SAVED_REELS_PAGE_SIZE,
     offset: int = 0,
 ):
     """
-    Protected Endpoint: Returns ONLY the authenticated user's real created Collections
-    and paginated bookmarked Clips (`SavedClip`), with optional `collection_id` filtering.
+    Protected Endpoint: Returns the authenticated user's Collections (on offset == 0)
+    and SQL-paginated bookmarked Clips (`SavedClip`, default 6-by-6) without ever loading
+    the user's full saved history into Python memory.
     """
     user = require_authenticated_user(request)
     safe_limit = max(1, min(int(limit), 60))
@@ -831,42 +845,38 @@ def list_saved_and_collections(
     clean_q = q.strip()
 
     all_user_collections = Collection.objects.filter(owner=user)
-    all_user_saved_clips = list(
-        SavedClip.objects.filter(user=user)
-        .select_related("clip")
-        .order_by("-created_at")
-    )
-
-    # Map each clip_id -> list of collection_ids it belongs to for this user
-    clip_collections_map: dict[str, list[str]] = {}
-    unique_all_clip_ids: set[str] = set()
-    for sc in all_user_saved_clips:
-        cid = str(sc.clip_id)
-        unique_all_clip_ids.add(cid)
-        if sc.collection_id:
-            col_str = str(sc.collection_id)
-            clip_collections_map.setdefault(cid, [])
-            if col_str not in clip_collections_map[cid]:
-                clip_collections_map[cid].append(col_str)
-
-    total_collections_count = all_user_collections.count()
-    total_saved_reels_count = len(unique_all_clip_ids)
-    active_reminders_count = all_user_collections.filter(reminder_enabled=True).count()
-    total_items = total_saved_reels_count
-
-    # Filter collections
-    collections_qs = all_user_collections
-    if clean_q:
-        collections_qs = collections_qs.filter(
-            Q(title__icontains=clean_q)
-            | Q(bottom_text__icontains=clean_q)
-            | Q(reminder_label__icontains=clean_q)
+    if safe_offset == 0:
+        total_collections_count = all_user_collections.count()
+        total_saved_reels_count = (
+            SavedClip.objects.filter(user=user).values("clip_id").distinct().count()
         )
-    if clean_filter not in ("all", "collections"):
-        collections_qs = collections_qs.filter(category__iexact=clean_filter)
+        active_reminders_count = all_user_collections.filter(reminder_enabled=True).count()
+        total_items = total_saved_reels_count
 
-    # Filter saved reels
-    saved_clips_qs = SavedClip.objects.filter(user=user).select_related("clip", "clip__creator").order_by("-created_at")
+        collections_qs = all_user_collections
+        if clean_q:
+            collections_qs = collections_qs.filter(
+                Q(title__icontains=clean_q)
+                | Q(bottom_text__icontains=clean_q)
+                | Q(reminder_label__icontains=clean_q)
+            )
+        if clean_filter not in ("all", "collections"):
+            collections_qs = collections_qs.filter(category__iexact=clean_filter)
+
+        serialized_collections = [
+            _serialize_collection(col, request=request) for col in collections_qs[:30]
+        ]
+        first_reminder_col = all_user_collections.filter(reminder_enabled=True).first()
+    else:
+        total_collections_count = 0
+        total_saved_reels_count = 0
+        active_reminders_count = 0
+        total_items = 0
+        serialized_collections = []
+        first_reminder_col = None
+
+    # Filter saved reels & paginate DISTINCT clip_ids strictly in SQL (scales cleanly to 100k+ saves)
+    saved_clips_qs = SavedClip.objects.filter(user=user)
     if clean_col_id:
         col_uuid = parse_uuid_or_none(clean_col_id)
         if col_uuid is None:
@@ -885,28 +895,54 @@ def list_saved_and_collections(
     elif clean_filter == "series":
         saved_clips_qs = saved_clips_qs.exclude(clip__filter_key__iexact="duas")
 
-    serialized_collections = [
-        _serialize_collection(col, request=request) for col in collections_qs
-    ]
+    page_clip_rows = list(
+        saved_clips_qs.values("clip_id")
+        .annotate(latest_saved=Max("created_at"))
+        .order_by("-latest_saved")[safe_offset : safe_offset + safe_limit + 1]
+    )
+    has_more = len(page_clip_rows) > safe_limit
+    page_clip_ids = [row["clip_id"] for row in page_clip_rows[:safe_limit]]
 
-    seen_clip_ids: set[str] = set()
+    # Hydrate ONLY the <=6 SavedClip rows for this page + their collection memberships
     serialized_reels: list[SavedReelItemSchema] = []
-    for sc in saved_clips_qs:
-        cid = str(sc.clip_id)
-        if cid in seen_clip_ids:
-            continue
-        seen_clip_ids.add(cid)
-        serialized_reels.append(
-            _serialize_saved_clip(
-                sc,
-                collection_ids_for_clip=clip_collections_map.get(cid, []),
-                request=request,
-            )
+    if page_clip_ids:
+        clip_collections_map: dict[str, list[str]] = {}
+        for cid_val, col_id_val in (
+            SavedClip.objects.filter(
+                user=user, clip_id__in=page_clip_ids, collection_id__isnull=False
+            ).values_list("clip_id", "collection_id")
+        ):
+            c_str = str(cid_val)
+            col_str = str(col_id_val)
+            clip_collections_map.setdefault(c_str, [])
+            if col_str not in clip_collections_map[c_str]:
+                clip_collections_map[c_str].append(col_str)
+
+        hydrated_rows = list(
+            saved_clips_qs.filter(clip_id__in=page_clip_ids)
+            .select_related("clip", "clip__creator")
+            .order_by("-created_at")
         )
-    serialized_reels = serialized_reels[safe_offset : safe_offset + safe_limit]
+        by_clip_id: dict[str, SavedClip] = {}
+        for sc in hydrated_rows:
+            cid_s = str(sc.clip_id)
+            if cid_s not in by_clip_id:
+                by_clip_id[cid_s] = sc
+
+        for cid_val in page_clip_ids:
+            sc_obj = by_clip_id.get(str(cid_val))
+            if sc_obj:
+                serialized_reels.append(
+                    _serialize_saved_clip(
+                        sc_obj,
+                        collection_ids_for_clip=clip_collections_map.get(str(cid_val), []),
+                        request=request,
+                    )
+                )
+
+    next_offset = safe_offset + len(serialized_reels)
 
     # Determine truthful reminder banner from user's active reminder collection if any
-    first_reminder_col = all_user_collections.filter(reminder_enabled=True).first()
     reminder_title = (
         f"🌅 {first_reminder_col.title} • {first_reminder_col.reminder_label}"
         if first_reminder_col and first_reminder_col.reminder_label
@@ -930,6 +966,8 @@ def list_saved_and_collections(
         ),
         collections=serialized_collections,
         saved_reels=serialized_reels,
+        has_more=has_more,
+        next_offset=next_offset if has_more else None,
     )
 
 
@@ -1039,6 +1077,7 @@ def get_saved_watch_queue(
                 title=clip.title or clip.caption[:60],
                 video_src=resolved_video,
                 cdn_video_src=resolved_video,
+                hls_url=resolve_cdn_hls_url(clip.resolved_hls_url, request=request),
                 poster_url=resolve_cdn_poster_url(clip.resolved_poster_url),
                 scholar=uploader_name,
                 scholar_slug=uploader_slug,

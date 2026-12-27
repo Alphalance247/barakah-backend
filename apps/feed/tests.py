@@ -606,3 +606,72 @@ class LibraryPaginationAndMindfulCapTests(TestCase):
         self.assertFalse(p2["has_more"])
         self.assertIsNone(p2["next_offset"])
 
+    def test_saved_sql_pagination_six_by_six_and_hls_webp_fields(self):
+        from apps.interactions.models import SavedClip
+        from apps.moderation.media import _build_hls_ladder, make_webp_thumbnail_bytes
+        from PIL import Image
+        import io
+
+        # Attach HLS + WebP thumbnail onto clip 0 and verify feed/library expose them
+        self.clips[0].hls_manifest_url = "https://cdn.example.com/hls/clip0/master.m3u8"
+        self.clips[0].thumbnail_url = "https://cdn.example.com/thumbs/clip0.webp"
+        self.clips[0].save(update_fields=["hls_manifest_url", "thumbnail_url"])
+
+        # Save 9 clips for creator and verify 6-by-6 SQL pagination
+        for idx in range(9):
+            SavedClip.objects.create(user=self.creator, clip=self.clips[idx])
+
+        headers = {
+            "HTTP_AUTHORIZATION": f"Bearer {create_access_token(self.creator)}",
+            "HTTP_HOST": "localhost",
+        }
+        s1 = self.client.get("/api/v1/saved/?limit=6&offset=0", **headers)
+        self.assertEqual(s1.status_code, 200)
+        d1 = s1.json()
+        self.assertEqual(len(d1["saved_reels"]), 6)
+        self.assertTrue(d1["has_more"])
+        self.assertEqual(d1["next_offset"], 6)
+        self.assertEqual(d1["total_saved_reels_count"], 9)
+
+        s2 = self.client.get("/api/v1/saved/?limit=6&offset=6", **headers)
+        self.assertEqual(s2.status_code, 200)
+        d2 = s2.json()
+        self.assertEqual(len(d2["saved_reels"]), 3)
+        self.assertFalse(d2["has_more"])
+        self.assertIsNone(d2["next_offset"])
+        self.assertEqual(d2["collections"], [])
+        self.assertTrue(
+            {c["id"] for c in d1["saved_reels"]}.isdisjoint(
+                {c["id"] for c in d2["saved_reels"]}
+            )
+        )
+
+        # Feed exposes hls_url and Library grid prefers lightweight WebP thumbnail_url
+        feed_res = self.client.get(
+            f"/api/v1/feed/?tab=explore&focus_clip_id={self.clips[0].id}",
+            **headers,
+        )
+        self.assertEqual(feed_res.status_code, 200)
+        focused = next(
+            (c for c in feed_res.json()["clips"] if c["id"] == str(self.clips[0].id)),
+            None,
+        )
+        self.assertIsNotNone(focused)
+        self.assertEqual(focused["hls_url"], "https://cdn.example.com/hls/clip0/master.m3u8")
+
+        # Verify WebP thumbnail generator produces <= 480px WebP bytes
+        buf = io.BytesIO()
+        Image.new("RGB", (1080, 1920), (15, 92, 77)).save(buf, format="JPEG")
+        webp_bytes = make_webp_thumbnail_bytes(buf.getvalue())
+        self.assertIsNotNone(webp_bytes)
+        with Image.open(io.BytesIO(webp_bytes)) as thumb_im:
+            self.assertEqual(thumb_im.format, "WEBP")
+            self.assertLessEqual(thumb_im.size[0], 480)
+
+        # Verify HLS ladder always puts 480p fast-start first and never upscales
+        ladder_1080 = _build_hls_ladder(1080, 1920)
+        self.assertEqual([t["short_side"] for t in ladder_1080], [480, 720, 1080])
+        ladder_480 = _build_hls_ladder(480, 854)
+        self.assertEqual([t["short_side"] for t in ladder_480], [480])
+
+

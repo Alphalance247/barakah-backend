@@ -221,8 +221,13 @@ AWS_QUERYSTRING_AUTH = os.getenv("AWS_QUERYSTRING_AUTH", _default_qs_auth).lower
     "yes",
 )
 AWS_S3_OBJECT_PARAMETERS = {
-    "CacheControl": "public, max-age=604800",
+    "CacheControl": "public, max-age=31536000, immutable",
 }
+BARAKAH_HLS_ENABLED = os.getenv("BARAKAH_HLS_ENABLED", "True").lower() in (
+    "true",
+    "1",
+    "yes",
+)
 
 AWS_USE_INSTANCE_ROLE = os.getenv("AWS_USE_INSTANCE_ROLE", "False").lower() in (
     "true",

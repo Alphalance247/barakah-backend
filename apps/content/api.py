@@ -15,7 +15,12 @@ from ninja import File, Router, UploadedFile
 from apps.accounts.api import StructuredAPIError
 from apps.accounts.auth import get_optional_user, require_authenticated_user
 from apps.accounts.models import CreatorFollow, User
-from apps.common.cdn import resolve_cdn_poster_url, resolve_cdn_video_url
+from apps.common.cdn import (
+    resolve_cdn_hls_url,
+    resolve_cdn_poster_url,
+    resolve_cdn_thumbnail_url,
+    resolve_cdn_video_url,
+)
 from apps.common.ratelimit import rate_limit
 from apps.common.validators import (
     MAX_UPLOAD_FILE_BYTES,
@@ -620,7 +625,7 @@ def list_library_content(
             views=_format_compact_views(c.views_count),
             views_count=c.views_count,
             saves_count=c.saves_count,
-            image_url=resolve_cdn_poster_url(c.resolved_poster_url),
+            image_url=resolve_cdn_thumbnail_url(c.resolved_thumbnail_url, c.resolved_poster_url),
             video_url=resolve_cdn_video_url(c.resolved_video_url, request=request),
             is_saved=str(c.id) in saved_clip_ids,
             created_at_iso=c.created_at.isoformat(),
@@ -647,7 +652,7 @@ def list_library_content(
             views_count=c.views_count,
             saves_count=c.saves_count,
             alt=f"{c.title} uploaded by {c.creator.full_name if c.creator else c.scholar_name}",
-            image_url=resolve_cdn_poster_url(c.resolved_poster_url),
+            image_url=resolve_cdn_thumbnail_url(c.resolved_thumbnail_url, c.resolved_poster_url),
             video_url=resolve_cdn_video_url(c.resolved_video_url, request=request),
             is_saved=str(c.id) in saved_clip_ids,
             created_at_iso=c.created_at.isoformat(),
@@ -855,7 +860,7 @@ def list_popular_this_week(
                 views=f"{_format_compact_views(clip.views_count)} views",
                 views_count=clip.views_count,
                 saves_count=clip.saves_count,
-                image_url=resolve_cdn_poster_url(clip.resolved_poster_url),
+                image_url=resolve_cdn_thumbnail_url(clip.resolved_thumbnail_url, clip.resolved_poster_url),
                 video_url=resolve_cdn_video_url(clip.resolved_video_url, request=request),
                 is_saved=str(clip.id) in saved_clip_ids,
                 created_at_iso=clip.created_at.isoformat(),
@@ -1048,6 +1053,7 @@ def get_library_watch_queue(
                 title=clip.title or clip.caption[:60],
                 video_src=resolved_video,
                 cdn_video_src=resolved_video,
+                hls_url=resolve_cdn_hls_url(clip.resolved_hls_url, request=request),
                 poster_url=resolve_cdn_poster_url(clip.resolved_poster_url),
                 scholar=uploader_name,
                 scholar_slug=uploader_slug,

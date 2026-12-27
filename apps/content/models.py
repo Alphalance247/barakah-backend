@@ -126,7 +126,19 @@ class Clip(TimeStampedUUIDModel):
         help_text="Optional cover/thumbnail image uploaded directly to S3 (served via CloudFront).",
     )
     video_url = models.URLField(max_length=500, blank=True, default="")
+    hls_manifest_url = models.URLField(
+        max_length=500,
+        blank=True,
+        default="",
+        help_text="Adaptive multi-bitrate HLS master.m3u8 URL (480p/720p/1080p) served via CloudFront/S3.",
+    )
     poster_url = models.URLField(max_length=500, blank=True, default="")
+    thumbnail_url = models.URLField(
+        max_length=500,
+        blank=True,
+        default="",
+        help_text="Lightweight 480px WebP grid thumbnail (~20 KB) for fast Library/Saved/Profile scrolling.",
+    )
     lecture_source_url = models.URLField(max_length=500, blank=True, default="")
     duration_seconds = models.PositiveSmallIntegerField(
         default=60,
@@ -207,6 +219,18 @@ class Clip(TimeStampedUUIDModel):
         verbose_name_plural = "Library Catalog (Popular & Short Clips)"
         indexes = [
             models.Index(fields=["verification_status", "created_at"]),
+            models.Index(
+                fields=["verification_status", "format", "-created_at"],
+                name="clip_status_fmt_created_idx",
+            ),
+            models.Index(
+                fields=["creator", "verification_status", "-created_at"],
+                name="clip_creator_status_crt_idx",
+            ),
+            models.Index(
+                fields=["verification_status", "is_popular_this_week", "-saves_count", "-views_count"],
+                name="clip_popular_week_idx",
+            ),
         ]
 
     @property
@@ -220,6 +244,11 @@ class Clip(TimeStampedUUIDModel):
         return (self.video_url or "").strip()
 
     @property
+    def resolved_hls_url(self) -> str:
+        """Returns the adaptive multi-bitrate HLS master.m3u8 URL when packaged."""
+        return (self.hls_manifest_url or "").strip()
+
+    @property
     def resolved_poster_url(self) -> str:
         """Prefers the S3/CloudFront `poster_image.url` and drops expired mockup URLs."""
         if self.poster_image:
@@ -231,6 +260,14 @@ class Clip(TimeStampedUUIDModel):
         if "lh3.googleusercontent.com/aida-public" in raw:
             return ""
         return raw
+
+    @property
+    def resolved_thumbnail_url(self) -> str:
+        """Prefers lightweight 480px WebP thumbnail for grids, falling back to HD poster."""
+        raw = (self.thumbnail_url or "").strip()
+        if raw and "lh3.googleusercontent.com/aida-public" not in raw:
+            return raw
+        return self.resolved_poster_url
 
     def save(self, *args, **kwargs):
         super().save(*args, **kwargs)

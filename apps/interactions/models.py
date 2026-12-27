@@ -195,3 +195,10 @@ class SavedClip(TimeStampedUUIDModel):
     class Meta:
         unique_together = ("user", "clip", "collection")
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["user", "-created_at"], name="saved_user_created_idx"),
+            models.Index(
+                fields=["user", "collection", "-created_at"],
+                name="saved_user_col_created_idx",
+            ),
+        ]
