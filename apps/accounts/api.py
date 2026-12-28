@@ -1039,6 +1039,13 @@ def _format_compact_views(views: int) -> str:
 
 PROFILE_MEDIA_PAGE_SIZE = 5
 
+# Creator watch queue: a vertical reel player only ever shows one clip at a
+# time, so a window of 12 keeps several swipes buffered ahead while bounding
+# how much a prolific creator's profile serializes per request.
+CREATOR_WATCH_PAGE_SIZE = 12
+CREATOR_WATCH_MAX_PAGE_SIZE = 30
+CREATOR_WATCH_FOCUS_LEAD_IN = 2  # clips kept above a deep-linked focus clip
+
 SUBMISSION_STATUSES = [
     Clip.VerificationStatus.PROCESSING,
     Clip.VerificationStatus.PENDING,
@@ -1863,10 +1870,19 @@ def get_creator_watch_queue(
     focus_clip_id: str = "",
     tab: str = "all",
     topic: str = "",
+    cursor: int = 0,
+    limit: int = CREATOR_WATCH_PAGE_SIZE,
 ):
     """
     Quota-exempt Creator Profile viewer endpoint (`/creator/{username}/watch`):
     Returns this uploader's approved playable clips filtered by active tab/topic.
+
+    Paginated: only a window of clips is hydrated and serialized per request.
+    Previously this returned a creator's ENTIRE catalogue in one response, so a
+    prolific uploader's profile serialized thousands of clips (media assets
+    prefetched) on every open. The ordered id list is still read in full, but
+    that is three small columns and no joins, which is what lets `total_count`
+    and the focused clip's absolute position stay exact.
     """
     clean_username = username.strip().lstrip("@").lower()
     creator = User.objects.filter(username__iexact=clean_username).first()
@@ -1888,24 +1904,7 @@ def get_creator_watch_queue(
     reshared_clip_ids: set[str] = set()
     is_following_creator = False
     if current_user:
-        liked_clip_ids = {
-            str(cid)
-            for cid in ClipLike.objects.filter(user=current_user).values_list(
-                "clip_id", flat=True
-            )
-        }
-        saved_clip_ids = {
-            str(cid)
-            for cid in SavedClip.objects.filter(user=current_user).values_list(
-                "clip_id", flat=True
-            )
-        }
-        reshared_clip_ids = {
-            str(cid)
-            for cid in ClipReshare.objects.filter(user=current_user).values_list(
-                "clip_id", flat=True
-            )
-        }
+        # Interaction flags are hydrated below, scoped to the clips being served.
         if current_user.id != creator.id:
             is_following_creator = CreatorFollow.objects.filter(
                 follower=current_user, creator=creator
@@ -1927,32 +1926,81 @@ def get_creator_watch_queue(
     elif clean_tab == "posts":
         qs = qs.filter(format=Clip.FormatChoices.POST)
 
-    candidate_clips = list(qs)
+    # Read ONLY the ordering/filtering columns, not whole rows: three small
+    # columns with no joins and no media_assets prefetch. This keeps the exact
+    # total and the focused clip's absolute position while costing a fraction
+    # of hydrating the full catalogue.
+    id_rows = list(qs.values_list("id", "category_label", "filter_key"))
     if clean_topic and clean_topic.lower() != "all":
-        candidate_clips = [
-            c
-            for c in candidate_clips
-            if (c.category_label or c.filter_key or "")
-            .split("•")[0]
-            .strip()
-            .lower()
-            == clean_topic.lower()
+        wanted_topic = clean_topic.lower()
+        id_rows = [
+            row
+            for row in id_rows
+            if (row[1] or row[2] or "").split("•")[0].strip().lower() == wanted_topic
         ]
 
+    ordered_ids = [row[0] for row in id_rows]
+
     focus_uuid = parse_uuid_or_none(clean_focus) if clean_focus else None
-    if focus_uuid and not any(str(c.id) == str(focus_uuid) for c in candidate_clips):
-        focused_clip = (
+    if focus_uuid and focus_uuid not in ordered_ids:
+        focus_exists = (
             Clip.objects.filter(
                 id=focus_uuid,
                 creator=creator,
                 verification_status=Clip.VerificationStatus.APPROVED,
             )
             .filter(~Q(video_url="") | ~Q(poster_url=""))
-            .prefetch_related("media_assets")
-            .first()
+            .exists()
         )
-        if focused_clip:
-            candidate_clips = [focused_clip] + candidate_clips
+        if focus_exists:
+            ordered_ids = [focus_uuid] + ordered_ids
+
+    total_count = len(ordered_ids)
+
+    # Open the window on the focused clip so deep-linking still lands correctly
+    # without shipping every clip before it.
+    safe_limit = max(1, min(int(limit), CREATOR_WATCH_MAX_PAGE_SIZE))
+    if cursor:
+        start_idx = max(0, min(int(cursor), total_count))
+    elif focus_uuid and focus_uuid in ordered_ids:
+        start_idx = max(0, ordered_ids.index(focus_uuid) - CREATOR_WATCH_FOCUS_LEAD_IN)
+    else:
+        start_idx = 0
+    end_idx = min(start_idx + safe_limit, total_count)
+    window_ids = ordered_ids[start_idx:end_idx]
+
+    # Hydrate full rows for the window only.
+    clip_by_id = {
+        c.id: c
+        for c in Clip.objects.filter(id__in=window_ids)
+        .select_related("creator")
+        .prefetch_related("media_assets")
+    }
+    candidate_clips = [clip_by_id[cid] for cid in window_ids if cid in clip_by_id]
+
+    # Hydrate the viewer's interaction flags for the clips actually being served.
+    # Scoped by id, these ride the (user, clip) unique indexes and stay bounded by
+    # the response size rather than the viewer's lifetime history.
+    if current_user and candidate_clips:
+        candidate_ids = [c.id for c in candidate_clips]
+        liked_clip_ids = {
+            str(cid)
+            for cid in ClipLike.objects.filter(
+                user=current_user, clip_id__in=candidate_ids
+            ).values_list("clip_id", flat=True)
+        }
+        saved_clip_ids = {
+            str(cid)
+            for cid in SavedClip.objects.filter(
+                user=current_user, clip_id__in=candidate_ids
+            ).values_list("clip_id", flat=True)
+        }
+        reshared_clip_ids = {
+            str(cid)
+            for cid in ClipReshare.objects.filter(
+                user=current_user, clip_id__in=candidate_ids
+            ).values_list("clip_id", flat=True)
+        }
 
     serialized_clips: list[FeedClipSchema] = []
     seen_ids: set[str] = set()
@@ -2018,13 +2066,20 @@ def get_creator_watch_queue(
                 initial_index = idx
                 break
 
+    # `total_count` is the creator's whole filtered catalogue (so the UI can
+    # still say "1 of 412"); `initial_index` is relative to THIS window.
+    has_more = end_idx < total_count
+
     return CreatorWatchResponseSchema(
         slug=creator.username,
         creator_name=creator_display,
         creator_handle=f"@{creator.username}",
         back_href=f"/creator/{creator.username}",
-        total_count=len(serialized_clips),
+        total_count=total_count,
         initial_index=initial_index,
+        cursor=start_idx,
+        next_cursor=end_idx if has_more else None,
+        has_more=has_more,
         clips=serialized_clips,
     )
 

@@ -217,4 +217,7 @@ class CreatorWatchResponseSchema(Schema):
     back_href: str
     total_count: int
     initial_index: int = 0
+    cursor: int = 0
+    next_cursor: int | None = None
+    has_more: bool = False
     clips: list[FeedClipSchema]

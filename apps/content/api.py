@@ -5,6 +5,7 @@ and Topic Library Discovery, Filtering & Sorting (/api/v1/library/).
 import re
 import uuid
 from django.conf import settings
+from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.storage import default_storage
 from django.db import IntegrityError, transaction
@@ -593,8 +594,36 @@ def get_clip_share_preview(request: HttpRequest, response: HttpResponse, clip_id
     )
 
 
+LIBRARY_CATALOG_COUNT_TTL = 120  # seconds; catalog totals change slowly
+
+
+def _cached_catalog_count(qs: QuerySet, cache_key: str | None) -> int:
+    """
+    COUNT(*) over the approved catalog, memoised in the shared cache.
+
+    These totals are identical for every viewer and only move when a clip is
+    approved or removed, yet they were recomputed on every Library request —
+    two full scans per page view. `cache_key` is None for free-text searches
+    (unbounded key space); those are served by the pg_trgm indexes instead.
+    """
+    if cache_key is None:
+        return qs.count()
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return int(cached)
+    value = qs.count()
+    cache.set(cache_key, value, timeout=LIBRARY_CATALOG_COUNT_TTL)
+    return value
+
+
 LIBRARY_PAGE_SIZE = 6
 LIBRARY_POPULAR_ROW_LIMIT = 6
+
+# Watch queue: one clip is on screen at a time, so a window of 12 buffers
+# several swipes ahead without serializing the whole catalogue per request.
+LIBRARY_WATCH_PAGE_SIZE = 12
+LIBRARY_WATCH_MAX_PAGE_SIZE = 30
+LIBRARY_WATCH_FOCUS_LEAD_IN = 2
 LIBRARY_BROWSE_CAP = 30  # Mindful cap (5 pages of 6) when casually browsing unfiltered
 LIBRARY_SEARCH_CAP = 60  # Deeper cap (10 pages of 6) when searching or filtering by topic
 
@@ -633,12 +662,7 @@ def list_library_content(
             from apps.feed.ranking import record_user_search_signal
 
             record_user_search_signal(user, query=clean_q, topic_filter=clean_topic)
-        saved_clip_ids = {
-            str(cid)
-            for cid in SavedClip.objects.filter(user=user).values_list(
-                "clip_id", flat=True
-            )
-        }
+        # Saved flags are hydrated after the page is chosen, scoped to it.
 
     base_approved = Clip.objects.filter(
         verification_status=Clip.VerificationStatus.APPROVED
@@ -652,7 +676,10 @@ def list_library_content(
             filter_key=clean_topic,
             sort_by=sort_by if sort_by != "recent" else "popular",
         )
-        total_popular_count = popular_base.count()
+        total_popular_count = _cached_catalog_count(
+            popular_base,
+            None if clean_q else f"lib:count:popular:{clean_topic}:{sort_by}",
+        )
         popular_qs = list(popular_base[:LIBRARY_POPULAR_ROW_LIMIT])
     else:
         total_popular_count = 0
@@ -665,7 +692,10 @@ def list_library_content(
         filter_key=clean_topic,
         sort_by=sort_by,
     )
-    total_explore_count = explore_base.count()
+    total_explore_count = _cached_catalog_count(
+        explore_base,
+        None if clean_q else f"lib:count:explore:{clean_topic}:{sort_by}",
+    )
     window_total = min(total_explore_count, browse_cap)
 
     if safe_offset >= window_total:
@@ -686,6 +716,18 @@ def list_library_content(
     else:
         slice_end = min(safe_offset + safe_limit, window_total)
         explore_qs = list(explore_base[safe_offset:slice_end])
+
+    # Hydrate "saved" flags for the clips on this page only, so the cost stays
+    # O(page size) instead of growing with the viewer's whole saved library.
+    if user:
+        page_clip_ids = [c.id for c in popular_qs] + [c.id for c in explore_qs]
+        if page_clip_ids:
+            saved_clip_ids = {
+                str(cid)
+                for cid in SavedClip.objects.filter(
+                    user=user, clip_id__in=page_clip_ids
+                ).values_list("clip_id", flat=True)
+            }
 
     popular_items = [
         LibraryPopularClipSchema(
@@ -831,16 +873,29 @@ def toggle_library_clip_bookmark(request, clip_id: str):
     }
 
 
-def _resolve_popular_week_category(clip: Clip) -> str:
-    key = (clip.filter_key or "").lower()
-    cat = (clip.category_label or "").lower()
+def _popular_week_category_from_parts(
+    title: str, filter_key: str, category_label: str
+) -> str:
+    """
+    Category resolution from the three columns it actually reads, so callers can
+    classify from a cheap `values_list` projection instead of hydrating Clip rows.
+    """
+    key = (filter_key or "").lower()
+    cat = (category_label or "").lower()
+    name = (title or "").lower()
     if key in ("duas", "adhkar") or "adhkar" in cat or "dua" in cat:
         return "adhkar"
-    if key in ("quran", "tafsir") or "tafsir" in cat or "quran" in cat or "surah" in clip.title.lower():
+    if key in ("quran", "tafsir") or "tafsir" in cat or "quran" in cat or "surah" in name:
         return "tafsir"
-    if key in ("family", "seerah") or "family" in cat or "home" in clip.title.lower():
+    if key in ("family", "seerah") or "family" in cat or "home" in name:
         return "family"
     return "heart"
+
+
+def _resolve_popular_week_category(clip: Clip) -> str:
+    return _popular_week_category_from_parts(
+        clip.title, clip.filter_key, clip.category_label
+    )
 
 
 @library_router.get("/popular", response=PopularThisWeekResponseSchema)
@@ -868,12 +923,7 @@ def list_popular_this_week(
             from apps.feed.ranking import record_user_search_signal
 
             record_user_search_signal(user, query=q, topic_filter=category)
-        saved_clip_ids = {
-            str(cid)
-            for cid in SavedClip.objects.filter(user=user).values_list(
-                "clip_id", flat=True
-            )
-        }
+        # Saved flags are hydrated after the page is chosen, scoped to it.
 
     qs = Clip.objects.filter(
         verification_status=Clip.VerificationStatus.APPROVED,
@@ -912,6 +962,15 @@ def list_popular_this_week(
 
     total_matching = min(len(matching_clips), LIBRARY_BROWSE_CAP)
     page_slice = matching_clips[safe_offset : min(safe_offset + safe_limit, total_matching)]
+
+    # Hydrate "saved" flags for this page only (O(page size), not O(saved library)).
+    if user and page_slice:
+        saved_clip_ids = {
+            str(cid)
+            for cid in SavedClip.objects.filter(
+                user=user, clip_id__in=[c.id for c, _ in page_slice]
+            ).values_list("clip_id", flat=True)
+        }
 
     serialized_clips: list[PopularThisWeekClipSchema] = []
     for clip, resolved_cat in page_slice:
@@ -992,11 +1051,16 @@ def get_library_watch_queue(
     category: str = "all",
     sort_by: str = "recent",
     q: str = "",
+    cursor: int = 0,
+    limit: int = LIBRARY_WATCH_PAGE_SIZE,
 ):
     """
     Public/Optional-Auth Endpoint: Returns the topic/search/popular Library queue as playable `FeedClipSchema`
     items for `/library/watch`. 100% exempt from `DailyWatchSession` ("Bookshelf Mode") so intentional study
     in `/library` and `/library/popular` plays freely without counting toward or getting cut off by daily feed limits.
+
+    Paginated: a window of clips is hydrated per request rather than the whole
+    matching catalogue.
     """
     user = get_optional_user(request)
     clean_focus = focus_clip_id.strip()
@@ -1012,23 +1076,7 @@ def get_library_watch_queue(
     reshared_clip_ids: set[str] = set()
     followed_creator_ids: set = set()
 
-    if user:
-        liked_clip_ids = {
-            str(cid)
-            for cid in ClipLike.objects.filter(user=user).values_list("clip_id", flat=True)
-        }
-        saved_clip_ids = {
-            str(cid)
-            for cid in SavedClip.objects.filter(user=user).values_list("clip_id", flat=True)
-        }
-        reshared_clip_ids = {
-            str(cid)
-            for cid in ClipReshare.objects.filter(user=user).values_list("clip_id", flat=True)
-        }
-        follows = list(
-            CreatorFollow.objects.filter(follower=user).select_related("creator")
-        )
-        followed_creator_ids = {rel.creator_id for rel in follows}
+    # Interaction flags are hydrated after `candidate_clips` is built, scoped to it.
 
     base_approved = (
         Clip.objects.filter(verification_status=Clip.VerificationStatus.APPROVED)
@@ -1053,46 +1101,101 @@ def get_library_watch_queue(
             if clean_sort == "latest"
             else pop_qs.order_by("-saves_count", "-views_count")
         )
-        candidate_clips = [
-            c
-            for c in pop_qs
-            if clean_cat == "all" or _resolve_popular_week_category(c) == clean_cat
-        ]
+        queue_qs = pop_qs
+        popular_category_filter = clean_cat
     elif clean_source == "popular_row":
         back_href = "/library"
         topic_label = LIBRARY_TOPIC_LABELS.get(clean_topic, "Library")
         context_title = (
             f"Popular • {topic_label}" if clean_topic != "all" else "Popular this week"
         )
-        candidate_clips = list(
-            _apply_library_filters_and_sort(
-                base_approved.filter(is_popular_this_week=True),
-                q=clean_q,
-                filter_key=clean_topic,
-                sort_by="popular",
-            )
+        queue_qs = _apply_library_filters_and_sort(
+            base_approved.filter(is_popular_this_week=True),
+            q=clean_q,
+            filter_key=clean_topic,
+            sort_by="popular",
         )
+        popular_category_filter = "all"
     else:
         back_href = "/library"
         if clean_q:
             context_title = f'Search: "{clean_q}"'
         else:
             context_title = LIBRARY_TOPIC_LABELS.get(clean_topic, "Library")
-        candidate_clips = list(
-            _apply_library_filters_and_sort(
-                base_approved,
-                q=clean_q,
-                filter_key=clean_topic,
-                sort_by=clean_sort,
-            )
+        queue_qs = _apply_library_filters_and_sort(
+            base_approved,
+            q=clean_q,
+            filter_key=clean_topic,
+            sort_by=clean_sort,
         )
+        popular_category_filter = "all"
+
+    # Read ONLY the ordering/classifying columns, never whole rows. This used to
+    # materialise the entire approved catalogue (media assets prefetched) on
+    # every open of the watch player.
+    id_rows = list(
+        queue_qs.values_list("id", "title", "filter_key", "category_label")
+    )
+    if popular_category_filter != "all":
+        id_rows = [
+            row
+            for row in id_rows
+            if _popular_week_category_from_parts(row[1], row[2], row[3])
+            == popular_category_filter
+        ]
+    ordered_ids = [row[0] for row in id_rows]
 
     # Ensure `focus_clip_id` is always included even if filters changed
     focus_uuid = parse_uuid_or_none(clean_focus) if clean_focus else None
-    if focus_uuid and not any(str(c.id) == str(focus_uuid) for c in candidate_clips):
-        focused_clip = base_approved.filter(id=focus_uuid).first()
-        if focused_clip:
-            candidate_clips = [focused_clip] + candidate_clips
+    if focus_uuid and focus_uuid not in ordered_ids:
+        if base_approved.filter(id=focus_uuid).exists():
+            ordered_ids = [focus_uuid] + ordered_ids
+
+    total_count = len(ordered_ids)
+
+    # Window on the focused clip so deep links land without shipping the queue.
+    safe_limit = max(1, min(int(limit), LIBRARY_WATCH_MAX_PAGE_SIZE))
+    if cursor:
+        start_idx = max(0, min(int(cursor), total_count))
+    elif focus_uuid and focus_uuid in ordered_ids:
+        start_idx = max(0, ordered_ids.index(focus_uuid) - LIBRARY_WATCH_FOCUS_LEAD_IN)
+    else:
+        start_idx = 0
+    end_idx = min(start_idx + safe_limit, total_count)
+    window_ids = ordered_ids[start_idx:end_idx]
+
+    clip_by_id = {c.id: c for c in base_approved.filter(id__in=window_ids)}
+    candidate_clips = [clip_by_id[cid] for cid in window_ids if cid in clip_by_id]
+
+    # Hydrate the viewer's interaction flags for the clips actually being served.
+    # Scoped by id, these ride the (user, clip) unique indexes and stay O(page size).
+    if user and candidate_clips:
+        candidate_ids = [c.id for c in candidate_clips]
+        liked_clip_ids = {
+            str(cid)
+            for cid in ClipLike.objects.filter(
+                user=user, clip_id__in=candidate_ids
+            ).values_list("clip_id", flat=True)
+        }
+        saved_clip_ids = {
+            str(cid)
+            for cid in SavedClip.objects.filter(
+                user=user, clip_id__in=candidate_ids
+            ).values_list("clip_id", flat=True)
+        }
+        reshared_clip_ids = {
+            str(cid)
+            for cid in ClipReshare.objects.filter(
+                user=user, clip_id__in=candidate_ids
+            ).values_list("clip_id", flat=True)
+        }
+        candidate_creator_ids = {c.creator_id for c in candidate_clips if c.creator_id}
+        if candidate_creator_ids:
+            followed_creator_ids = set(
+                CreatorFollow.objects.filter(
+                    follower=user, creator_id__in=candidate_creator_ids
+                ).values_list("creator_id", flat=True)
+            )
 
     seen_ids: set[str] = set()
     serialized_clips: list[FeedClipSchema] = []
@@ -1174,11 +1277,18 @@ def get_library_watch_queue(
                 initial_index = idx
                 break
 
+    # `total_count` is the whole matching queue; `initial_index` is relative to
+    # THIS window.
+    has_more = end_idx < total_count
+
     return LibraryWatchResponseSchema(
         source=clean_source,
         context_title=context_title,
         back_href=back_href,
-        total_count=len(serialized_clips),
+        total_count=total_count,
         initial_index=initial_index,
+        cursor=start_idx,
+        next_cursor=end_idx if has_more else None,
+        has_more=has_more,
         clips=serialized_clips,
     )

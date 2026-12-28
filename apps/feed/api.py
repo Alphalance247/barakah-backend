@@ -423,29 +423,17 @@ def get_home_feed(
         effective_limit = daily_limit + extra_quota
         can_extend_today = extra_quota < MAX_DAILY_EXTRA_QUOTA
 
-        liked_clip_ids = {
-            str(cid)
-            for cid in ClipLike.objects.filter(user=user).values_list(
-                "clip_id", flat=True
+        # NOTE: like / save / reshare sets are intentionally NOT loaded here.
+        # They are only needed to decorate the clips on the page actually being
+        # served, so they are fetched further down scoped to `page_ids`. Loading
+        # them per-user made request cost grow with a user's lifetime history.
+        if tab == "following":
+            # Only the Following tab needs this up front: it filters the catalog.
+            followed_creator_ids = set(
+                CreatorFollow.objects.filter(follower=user).values_list(
+                    "creator_id", flat=True
+                )
             )
-        }
-        saved_clip_ids = {
-            str(cid)
-            for cid in SavedClip.objects.filter(user=user).values_list(
-                "clip_id", flat=True
-            )
-        }
-        reshared_clip_ids = {
-            str(cid)
-            for cid in ClipReshare.objects.filter(user=user).values_list(
-                "clip_id", flat=True
-            )
-        }
-        followed_creator_ids = set(
-            CreatorFollow.objects.filter(follower=user).values_list(
-                "creator_id", flat=True
-            )
-        )
     else:
         watch_session = None
         daily_limit = getattr(settings, "BARAKAH_DEFAULT_DAILY_WATCH_LIMIT", 30)
@@ -644,6 +632,40 @@ def get_home_feed(
         .prefetch_related("media_assets")
     )
     clip_lookup = {str(c.id): c for c in page_clips}
+
+    # Hydrate the viewer's interaction flags for THIS PAGE ONLY. Scoped by
+    # `clip_id__in`, these ride the (user, clip) unique indexes and stay O(page
+    # size) no matter how long the viewer has been using Barakah.
+    if user and page_ids:
+        liked_clip_ids = {
+            str(cid)
+            for cid in ClipLike.objects.filter(
+                user=user, clip_id__in=page_ids
+            ).values_list("clip_id", flat=True)
+        }
+        saved_clip_ids = {
+            str(cid)
+            for cid in SavedClip.objects.filter(
+                user=user, clip_id__in=page_ids
+            ).values_list("clip_id", flat=True)
+        }
+        reshared_clip_ids = {
+            str(cid)
+            for cid in ClipReshare.objects.filter(
+                user=user, clip_id__in=page_ids
+            ).values_list("clip_id", flat=True)
+        }
+        if tab != "following":
+            # Following tab already loaded the full set to build the catalog.
+            page_creator_ids = {
+                c.creator_id for c in clip_lookup.values() if c.creator_id
+            }
+            if page_creator_ids:
+                followed_creator_ids = set(
+                    CreatorFollow.objects.filter(
+                        follower=user, creator_id__in=page_creator_ids
+                    ).values_list("creator_id", flat=True)
+                )
 
     serialized_clips: list[FeedClipSchema] = []
     for slot_i in range(start_idx, end_idx):
