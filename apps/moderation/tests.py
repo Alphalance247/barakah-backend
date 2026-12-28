@@ -514,17 +514,17 @@ class ModerationEndToEndTests(TestCase):
         self.assertEqual(norm.width, 1920)
         self.assertEqual(norm.height, 1280)
 
-    def test_v2_prompt_calibration_and_s4_text_filters(self):
+    def test_v3_prompt_calibration_and_s4_text_filters(self):
         from django.conf import settings
         from apps.moderation.ai.client import _load_system_prompt
         from apps.moderation.tasks import _check_text_s4
 
-        self.assertEqual(settings.MODERATION_PROMPT_VERSION, "v2")
-        prompt_text = _load_system_prompt("v2").lower()
-        self.assertIn("vocal humming", prompt_text)
-        self.assertIn("ambient sound", prompt_text)
+        self.assertEqual(settings.MODERATION_PROMPT_VERSION, "v3")
+        prompt_text = _load_system_prompt("v3").lower()
+        self.assertIn("wordless background humming", prompt_text)
+        self.assertIn("generic secular motivational", prompt_text)
+        self.assertIn("non-islamic image", prompt_text)
         self.assertIn("sadaqah jariyah", prompt_text)
-        self.assertIn("watermarks", prompt_text)
 
         # Legitimate Islamic captions with verse refs, dates, @handles, and dawah CTAs pass S4
         self.assertEqual(
@@ -545,3 +545,52 @@ class ModerationEndToEndTests(TestCase):
             _check_text_s4("Call +234 801 234 5678 to order today", "Offer", ["General"]),
             ("SPAM", "CAPTION"),
         )
+
+    @patch("apps.moderation.tasks.classify")
+    def test_multi_image_carousel_forces_post_format_and_exposes_media_urls(self, mock_classify):
+        mock_classify.return_value = AiResult(
+            verdict=_clean_verdict(rel=2, cf=2),
+            model="gemini-3.5-flash-lite",
+        )
+        u1 = self._upload_image(self.uploader, color=(15, 92, 77)).json()["upload_id"]
+        u2 = self._upload_image(self.uploader, color=(212, 168, 67)).json()["upload_id"]
+
+        # Even if client mistakenly passes format="REEL", image-only uploads must be saved as POST
+        res = self.client.post(
+            "/api/v1/content/submit",
+            data=json.dumps(
+                {
+                    "format": "REEL",
+                    "aspect_ratio": "fit",
+                    "caption": "Two-slide Quran Tadabbur carousel",
+                    "upload_ids": [u1, u2],
+                    "topics": ["Quran & Tafsir"],
+                }
+            ),
+            content_type="application/json",
+            **self._auth(self.uploader),
+        )
+        self.assertEqual(res.status_code, 200)
+        from apps.moderation.tasks import verify_submission
+
+        clip_id = res.json()["submission_id"]
+        verify_submission(clip_id)
+        clip = Clip.objects.get(id=clip_id)
+        self.assertEqual(clip.format, Clip.FormatChoices.POST)
+        self.assertEqual(clip.verification_status, Clip.VerificationStatus.APPROVED)
+        self.assertEqual(clip.media_assets.count(), 2)
+
+        # Verify feed returns media_type="IMAGE" and both ordered carousel URLs
+        feed_res = self.client.get(
+            f"/api/v1/feed/?tab=explore&focus_clip_id={clip.id}",
+            **self._auth(self.uploader),
+        )
+        self.assertEqual(feed_res.status_code, 200)
+        focused = next(
+            (c for c in feed_res.json()["clips"] if c["id"] == str(clip.id)),
+            None,
+        )
+        self.assertIsNotNone(focused)
+        self.assertEqual(focused["media_type"], "IMAGE")
+        self.assertEqual(len(focused["media_urls"]), 2)
+        self.assertEqual(focused["aspect_ratio"], "fit")

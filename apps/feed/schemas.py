@@ -11,6 +11,8 @@ class FeedClipSchema(Schema):
     cdn_video_src: str
     hls_url: str = ""
     poster_url: str
+    media_type: Literal["VIDEO", "IMAGE"] = "VIDEO"
+    media_urls: list[str] = []
     aspect_ratio: str = "9:16"
     scholar: str
     scholar_slug: str

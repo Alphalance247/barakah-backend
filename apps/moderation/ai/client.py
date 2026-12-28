@@ -37,7 +37,7 @@ class AiResult:
     verdict: AiVerdict | None
     blocked: bool = False
     model: str = ""
-    prompt_version: str = "v2"
+    prompt_version: str = "v3"
     tokens_prompt: int = 0
     tokens_cached: int = 0
     tokens_output: int = 0
@@ -47,7 +47,7 @@ class AiResult:
     error: str = ""
 
 
-def _load_system_prompt(version: str = "v2") -> str:
+def _load_system_prompt(version: str = "v3") -> str:
     prompt_path = PROMPT_DIR / f"{version}.txt"
     return prompt_path.read_text(encoding="utf-8").strip()
 
@@ -99,7 +99,7 @@ def _run_gemini_request(
     *,
     escalate: bool = False,
 ) -> AiResult:
-    prompt_version = getattr(settings, "MODERATION_PROMPT_VERSION", "v2")
+    prompt_version = getattr(settings, "MODERATION_PROMPT_VERSION", "v3")
     model_name = (
         getattr(settings, "GEMINI_MODEL_ESCALATION", "gemini-3.5-flash")
         if escalate
@@ -275,6 +275,19 @@ def classify(
         return AiResult(verdict=None, error=f"google-genai SDK not installed: {exc}")
 
     parts: list = []
+
+    if media.kind in ("image", "images"):
+        parts.append(
+            f"[UPLOAD TYPE: IMAGE POST ({len(media.frames)} image(s)) — "
+            "Judge EVERY uploaded image strictly on its own Islamic relevance, modesty, and safety. "
+            "Do NOT approve a non-Islamic or inappropriate photo because of the caption or topic tag.]"
+        )
+    else:
+        parts.append(
+            "[UPLOAD TYPE: VIDEO — Judge visuals, spoken content beneficence, and audio strictly: "
+            "allow beneficial Islamic speech (including gentle wordless humming only under speech) and Quran recitation; "
+            "flag songs (secular or religious/Arabic), musical instruments, non-beneficial speech, or generic non-Islamic motivation.]"
+        )
 
     if media.frames:
         for idx, frame_jpeg in enumerate(media.frames):

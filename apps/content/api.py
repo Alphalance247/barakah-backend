@@ -20,6 +20,7 @@ from apps.common.cdn import (
     resolve_cdn_poster_url,
     resolve_cdn_thumbnail_url,
     resolve_cdn_video_url,
+    resolve_clip_media_payload,
 )
 from apps.common.ratelimit import rate_limit
 from apps.common.validators import (
@@ -279,10 +280,10 @@ def submit_clip_for_verification(request: HttpRequest, payload: SubmitClipInput)
 
         ordered_uploads = [upload_by_id[uid] for uid in parsed_ids]
         has_video = any(u.media_type == UploadedMedia.MediaType.VIDEO for u in ordered_uploads)
+        # Always derive Clip.format strictly from actual uploaded media types so photo uploads
+        # are never misclassified as Reels even if the client tab defaulted to "REEL".
         resolved_format = (
-            Clip.FormatChoices.REEL
-            if (payload.format == "REEL" or has_video)
-            else Clip.FormatChoices.POST
+            Clip.FormatChoices.REEL if has_video else Clip.FormatChoices.POST
         )
         if resolved_format == Clip.FormatChoices.REEL and len(ordered_uploads) > 1:
             ordered_uploads = [
@@ -1031,8 +1032,9 @@ def get_library_watch_queue(
 
     base_approved = (
         Clip.objects.filter(verification_status=Clip.VerificationStatus.APPROVED)
-        .exclude(video_url="")
+        .filter(~Q(video_url="") | ~Q(poster_url=""))
         .select_related("creator")
+        .prefetch_related("media_assets")
     )
 
     if clean_source == "popular_page":
@@ -1099,7 +1101,10 @@ def get_library_watch_queue(
         if cid in seen_ids:
             continue
         resolved_video = resolve_cdn_video_url(clip.resolved_video_url, request=request)
-        if not resolved_video:
+        media_type, media_urls = resolve_clip_media_payload(clip)
+        if media_type == "VIDEO" and not resolved_video:
+            continue
+        if media_type == "IMAGE" and not media_urls:
             continue
         seen_ids.add(cid)
 
@@ -1134,6 +1139,8 @@ def get_library_watch_queue(
                 cdn_video_src=resolved_video,
                 hls_url=resolve_cdn_hls_url(clip.resolved_hls_url, request=request),
                 poster_url=resolve_cdn_poster_url(clip.resolved_poster_url),
+                media_type=media_type,
+                media_urls=media_urls,
                 aspect_ratio=(clip.aspect_ratio or "9:16"),
                 scholar=uploader_name,
                 scholar_slug=uploader_slug,

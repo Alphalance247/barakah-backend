@@ -17,6 +17,7 @@ from apps.common.cdn import (
     resolve_cdn_poster_url,
     resolve_cdn_thumbnail_url,
     resolve_cdn_video_url,
+    resolve_clip_media_payload,
 )
 from apps.common.ratelimit import rate_limit
 from apps.common.realtime import get_events_since, publish_realtime_event
@@ -1044,7 +1045,10 @@ def get_saved_watch_queue(
         if cid in seen_ids:
             continue
         resolved_video = resolve_cdn_video_url(clip.resolved_video_url, request=request)
-        if not resolved_video:
+        media_type, media_urls = resolve_clip_media_payload(clip)
+        if media_type == "VIDEO" and not resolved_video:
+            continue
+        if media_type == "IMAGE" and not media_urls:
             continue
         seen_ids.add(cid)
 
@@ -1079,6 +1083,8 @@ def get_saved_watch_queue(
                 cdn_video_src=resolved_video,
                 hls_url=resolve_cdn_hls_url(clip.resolved_hls_url, request=request),
                 poster_url=resolve_cdn_poster_url(clip.resolved_poster_url),
+                media_type=media_type,
+                media_urls=media_urls,
                 aspect_ratio=(clip.aspect_ratio or "9:16"),
                 scholar=uploader_name,
                 scholar_slug=uploader_slug,

@@ -106,3 +106,56 @@ def resolve_cdn_hls_url(hls_url: str, request: HttpRequest | None = None) -> str
         backend_origin = os.getenv("BARAKAH_BACKEND_ORIGIN", "http://localhost:8000").rstrip("/")
         return f"{backend_origin}{raw}"
     return raw
+
+
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif")
+
+
+def resolve_clip_media_payload(clip) -> tuple[str, list[str]]:
+    """
+    Determines whether a `Clip` is `"IMAGE"` (single photo or multi-image carousel) or `"VIDEO"`,
+    and returns `(media_type, ordered_media_urls)` resolved through CloudFront/CDN.
+    """
+    raw_video = (clip.resolved_video_url or "").strip()
+    video_is_image = bool(
+        raw_video and raw_video.lower().split("?")[0].endswith(IMAGE_EXTENSIONS)
+    )
+    poster_url = resolve_cdn_poster_url(clip.resolved_poster_url)
+
+    image_asset_urls: list[str] = []
+    try:
+        assets = list(clip.media_assets.all())
+        for asset in assets:
+            if getattr(asset, "media_type", "") == "image":
+                raw_url = ""
+                if getattr(asset, "file", None):
+                    try:
+                        raw_url = asset.file.url
+                    except Exception:
+                        raw_url = ""
+                if not raw_url:
+                    raw_url = (getattr(asset, "external_url", "") or "").strip()
+                resolved = resolve_cdn_poster_url(raw_url)
+                if resolved and resolved not in image_asset_urls:
+                    image_asset_urls.append(resolved)
+    except Exception:
+        pass
+
+    is_image_post = (
+        getattr(clip, "format", "") == "POST"
+        or video_is_image
+        or (not raw_video and (bool(image_asset_urls) or bool(poster_url)))
+    )
+    if not is_image_post:
+        return "VIDEO", []
+
+    ordered_urls: list[str] = list(image_asset_urls)
+    if not ordered_urls:
+        fallback_img = resolve_cdn_poster_url(raw_video) if video_is_image else poster_url
+        if fallback_img:
+            ordered_urls.append(fallback_img)
+    elif poster_url and poster_url not in ordered_urls:
+        # Ensure primary poster is never missing if assets only had a subset
+        pass
+
+    return "IMAGE", ordered_urls

@@ -262,7 +262,7 @@ GEMINI_API_TIER = os.getenv("GEMINI_API_TIER", "free").strip().lower()
 ALLOW_FREE_TIER_WITH_REAL_DATA = os.getenv(
     "ALLOW_FREE_TIER_WITH_REAL_DATA", "False"
 ).lower() in ("true", "1", "yes")
-MODERATION_PROMPT_VERSION = os.getenv("MODERATION_PROMPT_VERSION", "v2").strip() or "v2"
+MODERATION_PROMPT_VERSION = os.getenv("MODERATION_PROMPT_VERSION", "v3").strip() or "v3"
 MODERATION_SYNC_MODE = os.getenv("MODERATION_SYNC_MODE", "False").lower() in (
     "true",
     "1",

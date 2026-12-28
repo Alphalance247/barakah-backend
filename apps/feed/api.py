@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from django.conf import settings
 from django.core.cache import cache
 from django.db import IntegrityError, transaction
-from django.db.models import F
+from django.db.models import F, Q
 from django.http import FileResponse, Http404, HttpRequest, StreamingHttpResponse
 from django.utils import timezone
 from ninja import Router
@@ -36,6 +36,7 @@ from apps.common.cdn import (
     resolve_cdn_hls_url,
     resolve_cdn_poster_url,
     resolve_cdn_video_url,
+    resolve_clip_media_payload,
 )
 from apps.common.ratelimit import rate_limit
 from apps.common.validators import clean_avatar_url, parse_uuid_or_none
@@ -456,9 +457,9 @@ def get_home_feed(
     base_approved_qs = (
         Clip.objects.filter(
             verification_status=Clip.VerificationStatus.APPROVED,
-            format=Clip.FormatChoices.REEL,
+            format__in=[Clip.FormatChoices.REEL, Clip.FormatChoices.POST],
         )
-        .exclude(video_url="")
+        .filter(~Q(video_url="") | ~Q(poster_url=""))
         .order_by("-created_at")
     )
 
@@ -559,11 +560,11 @@ def get_home_feed(
     # Optional deep-link override (`/feed?clip=<id>`) — strictly APPROVED clips (or uploader/staff)
     focus_uuid = parse_uuid_or_none(clean_focus_id) if clean_focus_id else None
     if focus_uuid:
-        focused_qs = Clip.objects.filter(id=focus_uuid).exclude(video_url="")
+        focused_qs = Clip.objects.filter(id=focus_uuid).filter(
+            ~Q(video_url="") | ~Q(poster_url="")
+        )
         if not (user and (user.is_staff or user.is_superuser)):
             if user:
-                from django.db.models import Q
-
                 focused_qs = focused_qs.filter(
                     Q(verification_status=Clip.VerificationStatus.APPROVED)
                     | Q(creator=user)
@@ -637,7 +638,11 @@ def get_home_feed(
 
     # Hydrate ONLY the <=10 Clip rows for this page!
     page_ids = list(dict.fromkeys(deck_ids[start_idx:end_idx]))
-    page_clips = Clip.objects.filter(id__in=page_ids).select_related("creator")
+    page_clips = (
+        Clip.objects.filter(id__in=page_ids)
+        .select_related("creator")
+        .prefetch_related("media_assets")
+    )
     clip_lookup = {str(c.id): c for c in page_clips}
 
     serialized_clips: list[FeedClipSchema] = []
@@ -647,7 +652,10 @@ def get_home_feed(
         if not clip:
             continue
         resolved_video = resolve_cdn_video_url(clip.resolved_video_url, request=request)
-        if not resolved_video:
+        media_type, media_urls = resolve_clip_media_payload(clip)
+        if media_type == "VIDEO" and not resolved_video:
+            continue
+        if media_type == "IMAGE" and not media_urls:
             continue
 
         uploader_name = (
@@ -681,6 +689,8 @@ def get_home_feed(
                 cdn_video_src=resolved_video,
                 hls_url=resolve_cdn_hls_url(clip.resolved_hls_url, request=request),
                 poster_url=resolve_cdn_poster_url(clip.resolved_poster_url),
+                media_type=media_type,
+                media_urls=media_urls,
                 aspect_ratio=(clip.aspect_ratio or "9:16"),
                 scholar=uploader_name,
                 scholar_slug=uploader_slug,
@@ -783,9 +793,9 @@ def mark_clip_watched(
             str(cid)
             for cid in Clip.objects.filter(
                 verification_status=Clip.VerificationStatus.APPROVED,
-                format=Clip.FormatChoices.REEL,
+                format__in=[Clip.FormatChoices.REEL, Clip.FormatChoices.POST],
             )
-            .exclude(video_url="")
+            .filter(~Q(video_url="") | ~Q(poster_url=""))
             .order_by("-created_at")
             .values_list("id", flat=True)[: max(session_obj.effective_limit * 3, 150)]
         ]
@@ -887,9 +897,9 @@ def extend_daily_watch_session(
         catalog_ids = _get_ranked_catalog_ids(
             Clip.objects.filter(
                 verification_status=Clip.VerificationStatus.APPROVED,
-                format=Clip.FormatChoices.REEL,
+                format__in=[Clip.FormatChoices.REEL, Clip.FormatChoices.POST],
             )
-            .exclude(video_url="")
+            .filter(~Q(video_url="") | ~Q(poster_url=""))
             .order_by("-created_at"),
             user=user,
             cycle_date=cycle_date,
@@ -958,9 +968,9 @@ def refresh_daily_feed(
     base_refresh_qs = (
         Clip.objects.filter(
             verification_status=Clip.VerificationStatus.APPROVED,
-            format=Clip.FormatChoices.REEL,
+            format__in=[Clip.FormatChoices.REEL, Clip.FormatChoices.POST],
         )
-        .exclude(video_url="")
+        .filter(~Q(video_url="") | ~Q(poster_url=""))
         .order_by("-created_at")
     )
     ranked_ids = _get_ranked_catalog_ids(

@@ -16,7 +16,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.storage import default_storage
 from django.core.mail import send_mail
 from django.db import IntegrityError, transaction
-from django.db.models import F, Max
+from django.db.models import F, Max, Q
 from django.http import HttpRequest, HttpResponse
 from django.utils import timezone
 from ninja import File, Router, UploadedFile
@@ -25,6 +25,7 @@ from apps.common.cdn import (
     resolve_cdn_poster_url,
     resolve_cdn_thumbnail_url,
     resolve_cdn_video_url,
+    resolve_clip_media_payload,
 )
 from apps.common.ratelimit import enforce_rate_limit, rate_limit
 from apps.common.validators import (
@@ -1915,7 +1916,8 @@ def get_creator_watch_queue(
             creator=creator,
             verification_status=Clip.VerificationStatus.APPROVED,
         )
-        .exclude(video_url="")
+        .filter(~Q(video_url="") | ~Q(poster_url=""))
+        .prefetch_related("media_assets")
         .order_by("-created_at")
     )
     if clean_tab == "lectures":
@@ -1945,7 +1947,8 @@ def get_creator_watch_queue(
                 creator=creator,
                 verification_status=Clip.VerificationStatus.APPROVED,
             )
-            .exclude(video_url="")
+            .filter(~Q(video_url="") | ~Q(poster_url=""))
+            .prefetch_related("media_assets")
             .first()
         )
         if focused_clip:
@@ -1960,7 +1963,10 @@ def get_creator_watch_queue(
         if cid in seen_ids:
             continue
         resolved_video = resolve_cdn_video_url(clip.resolved_video_url, request=request)
-        if not resolved_video:
+        media_type, media_urls = resolve_clip_media_payload(clip)
+        if media_type == "VIDEO" and not resolved_video:
+            continue
+        if media_type == "IMAGE" and not media_urls:
             continue
         seen_ids.add(cid)
 
@@ -1977,6 +1983,8 @@ def get_creator_watch_queue(
                 cdn_video_src=resolved_video,
                 hls_url=resolve_cdn_hls_url(clip.resolved_hls_url, request=request),
                 poster_url=resolve_cdn_poster_url(clip.resolved_poster_url),
+                media_type=media_type,
+                media_urls=media_urls,
                 aspect_ratio=(clip.aspect_ratio or "9:16"),
                 scholar=creator_display,
                 scholar_slug=creator.username,

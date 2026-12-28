@@ -6,8 +6,8 @@ Never exposes raw AI wording, internal model names, thresholds, or scores to upl
 from django.utils import timezone
 
 REASON_HEADLINES: dict[str, str] = {
-    "NOT_ISLAMIC": "This doesn't appear to be Islamic content. Barakah only hosts Islamic reminders, lectures and related material.",
-    "MUSIC": "This clip appears to contain a song or prominent musical instruments, which our guidelines don't allow.",
+    "NOT_ISLAMIC": "This doesn't appear to be strictly Islamic content. Barakah only hosts beneficial Islamic reminders, lectures, and Islamic graphics.",
+    "MUSIC": "This clip contains a song or musical instruments, which our guidelines don't allow.",
     "IMMODEST": "This content doesn't meet our modesty guidelines.",
     "PROFANITY": "This content contains language that isn't allowed on Barakah.",
     "NUDITY": "This content shows nudity or sexual content, which isn't allowed on Barakah.",
@@ -23,8 +23,8 @@ REASON_HEADLINES: dict[str, str] = {
 }
 
 REASON_FIX_TEXT: dict[str, str] = {
-    "NOT_ISLAMIC": "Make sure the main topic is Islamic: a reminder, lecture, recitation or Islamic aspect of daily life. You can add context in the caption.",
-    "MUSIC": "Remove the song or prominent background instruments. Vocals-only nasheeds, gentle humming, and natural ambient sounds are welcome.",
+    "NOT_ISLAMIC": "Share strictly Islamic-integrated reminders, Quran/Hadith graphics, or beneficial Islamic talks. Generic secular motivation or unrelated photos aren't permitted.",
+    "MUSIC": "Remove songs or musical instruments (including beats or synths). Beneficial Islamic speech, Quran recitation, and gentle wordless background humming are welcome.",
     "IMMODEST": "Use footage or images where everyone is dressed according to our modesty guidelines, or crop or blur the part that doesn't.",
     "PROFANITY": "Remove the language from the audio, on-screen text or caption.",
     "SPAM": "Remove commercial ads, external sales links, or phone numbers. Normal Islamic creator handles and reminders to share are fine.",
@@ -41,8 +41,8 @@ REASON_FIX_TEXT: dict[str, str] = {
 
 PRESET_REVIEWER_NOTES: dict[str, list[str]] = {
     "MUSIC": [
-        "A song or prominent musical instruments are audible in this clip.",
-        "The background track includes prominent instrumental music.",
+        "A song or musical instruments are audible in this clip.",
+        "This clip is primarily a song or includes unsupported musical accompaniment.",
     ],
     "IMMODEST": [
         "Clothing shown in the footage does not meet our modesty guidelines.",
