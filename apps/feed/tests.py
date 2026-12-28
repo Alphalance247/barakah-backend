@@ -674,4 +674,36 @@ class LibraryPaginationAndMindfulCapTests(TestCase):
         ladder_480 = _build_hls_ladder(480, 854)
         self.assertEqual([t["short_side"] for t in ladder_480], [480])
 
+    def test_public_clip_share_preview_endpoint(self):
+        approved_clip = self.clips[0]
+        approved_clip.poster_url = "https://cdn.example.com/posters/clip0.jpg"
+        approved_clip.duration_seconds = 48
+        approved_clip.save(update_fields=["poster_url", "duration_seconds"])
+
+        # Public unauthenticated crawler request returns approved clip metadata + Cache-Control
+        res = self.client.get(f"/api/v1/content/clips/{approved_clip.id}/preview")
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("public", res.headers.get("Cache-Control", ""))
+        data = res.json()
+        self.assertEqual(data["id"], str(approved_clip.id))
+        self.assertEqual(data["duration_label"], "0:48")
+        self.assertEqual(data["poster_url"], "https://cdn.example.com/posters/clip0.jpg")
+        self.assertEqual(data["media_type"], "VIDEO")
+        self.assertTrue(data["is_verified"])
+
+        # Pending/non-approved clips are never exposed publicly (404)
+        pending_clip = Clip.objects.create(
+            creator=self.creator,
+            format=Clip.FormatChoices.REEL,
+            title="Pending Reflection",
+            caption="Awaiting review",
+            verification_status=Clip.VerificationStatus.PENDING,
+        )
+        res_pending = self.client.get(f"/api/v1/content/clips/{pending_clip.id}/preview")
+        self.assertEqual(res_pending.status_code, 404)
+
+        # Invalid UUID also returns 404 cleanly
+        res_bad = self.client.get("/api/v1/content/clips/not-a-uuid/preview")
+        self.assertEqual(res_bad.status_code, 404)
+
 

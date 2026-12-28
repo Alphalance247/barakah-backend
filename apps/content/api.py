@@ -9,7 +9,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.storage import default_storage
 from django.db import IntegrityError, transaction
 from django.db.models import F, Q, QuerySet
-from django.http import HttpRequest
+from django.http import HttpRequest, HttpResponse
 from django.utils import timezone
 from ninja import File, Router, UploadedFile
 from apps.accounts.api import StructuredAPIError
@@ -59,6 +59,7 @@ from .schemas import (
     PopularThisWeekClipSchema,
     PopularThisWeekResponseSchema,
     LibraryWatchResponseSchema,
+    ClipSharePreviewSchema,
 )
 
 content_router = Router()
@@ -511,6 +512,79 @@ def submit_clip_appeal(request: HttpRequest, clip_id: str, payload: AppealInput)
         "appeal_id": str(appeal.id),
         "message": "Your request for a second review has been received. A different reviewer will look at it within 24 hours.",
     }
+
+
+@content_router.get("/clips/{clip_id}/preview", response=ClipSharePreviewSchema)
+@rate_limit("clip_share_preview", limit=180, window_seconds=60)
+def get_clip_share_preview(request: HttpRequest, response: HttpResponse, clip_id: str):
+    """
+    Lightweight public read-only metadata for social link previews (Open Graph / Twitter /
+    WhatsApp / Slack) and `/clip/[id]` sharing. Strictly serves APPROVED clips only.
+    """
+    parsed_id = parse_uuid_or_none(clip_id)
+    if parsed_id is None:
+        raise StructuredAPIError(
+            status_code=404,
+            code="CLIP_NOT_FOUND",
+            message="This reflection could not be found.",
+        )
+
+    clip = (
+        Clip.objects.select_related("creator")
+        .filter(id=parsed_id, verification_status=Clip.VerificationStatus.APPROVED)
+        .first()
+    )
+    if clip is None:
+        raise StructuredAPIError(
+            status_code=404,
+            code="CLIP_NOT_FOUND",
+            message="This reflection is no longer available.",
+        )
+
+    raw_video = (clip.resolved_video_url or "").strip()
+    is_image_post = clip.format == Clip.FormatChoices.POST or any(
+        raw_video.lower().split("?")[0].endswith(ext)
+        for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif")
+    )
+    poster_url = resolve_cdn_poster_url(clip.resolved_poster_url)
+    thumbnail_url = resolve_cdn_thumbnail_url(clip.thumbnail_url, clip.resolved_poster_url)
+    image_src = resolve_cdn_poster_url(raw_video) if is_image_post else poster_url
+
+    creator = clip.creator
+    display_name = (
+        (creator.full_name or "").strip()
+        or (creator.username or "").strip()
+        or (clip.scholar_name or "").strip()
+        or "Barakah Member"
+    )
+    topic_label = (
+        (clip.topic_tags[0] if isinstance(clip.topic_tags, list) and clip.topic_tags else "")
+        or (clip.category_label or "").strip()
+        or (clip.filter_key or "Reflection").replace("_", " ").title()
+    )
+    title = (clip.title or "").strip() or (clip.caption or "").strip()[:90] or "Beneficial Islamic Reflection"
+
+    response["Cache-Control"] = "public, max-age=300, s-maxage=600"
+    return ClipSharePreviewSchema(
+        id=str(clip.id),
+        title=title,
+        caption=(clip.caption or "").strip()[:280],
+        topic_label=str(topic_label)[:60],
+        filter_key=(clip.filter_key or "quran").strip(),
+        scholar=display_name,
+        creator_username=(creator.username or "").strip(),
+        creator_avatar_url=clean_avatar_url(creator.avatar_url),
+        is_verified=True,
+        media_type="IMAGE" if is_image_post else "VIDEO",
+        duration_seconds=int(clip.duration_seconds or 0),
+        duration_label=_format_duration_mmss(int(clip.duration_seconds or 0)),
+        poster_url=poster_url,
+        thumbnail_url=thumbnail_url,
+        image_src=image_src,
+        likes_count=int(clip.likes_count or 0),
+        saves_count=int(clip.saves_count or 0),
+        created_at_iso=clip.created_at.isoformat() if clip.created_at else "",
+    )
 
 
 LIBRARY_PAGE_SIZE = 6

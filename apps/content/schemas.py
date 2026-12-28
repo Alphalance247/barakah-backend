@@ -118,3 +118,24 @@ class LibraryWatchResponseSchema(Schema):
     total_count: int
     initial_index: int = 0
     clips: list[FeedClipSchema]
+
+
+class ClipSharePreviewSchema(Schema):
+    id: str
+    title: str
+    caption: str
+    topic_label: str
+    filter_key: str
+    scholar: str
+    creator_username: str
+    creator_avatar_url: str = ""
+    is_verified: bool = True
+    media_type: Literal["VIDEO", "IMAGE"] = "VIDEO"
+    duration_seconds: int = 60
+    duration_label: str = "1:00"
+    poster_url: str = ""
+    thumbnail_url: str = ""
+    image_src: str = ""
+    likes_count: int = 0
+    saves_count: int = 0
+    created_at_iso: str = ""
