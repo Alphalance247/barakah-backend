@@ -1803,6 +1803,54 @@ def get_public_creator_profile(
     )
 
 
+@profiles_router.get("/creators/{username}/og-avatar.jpg")
+@rate_limit("creator_og_avatar", limit=180, window_seconds=60)
+def get_creator_og_avatar(request: HttpRequest, username: str):
+    """
+    Returns a clean 360x360 square JPEG version of the creator's profile avatar
+    for Open Graph / social profile link cards (converting WebP/PNG/relative media cleanly).
+    """
+    import urllib.request
+    from django.core.files.storage import default_storage
+    from apps.moderation.media import convert_image_bytes_to_jpeg
+
+    clean_username = username.strip().lstrip("@").lower()
+    creator = User.objects.filter(username__iexact=clean_username, is_active=True).first()
+    if not creator:
+        return HttpResponse(status=404)
+
+    raw_avatar = _clean_avatar_url(creator.avatar_url)
+    if not raw_avatar:
+        return HttpResponse(status=404)
+
+    raw_bytes: bytes | None = None
+    try:
+        if raw_avatar.startswith("http://") or raw_avatar.startswith("https://"):
+            req = urllib.request.Request(
+                raw_avatar, headers={"User-Agent": "BarakahPreviewBot/1.0"}
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw_bytes = resp.read(5_000_000)
+        elif raw_avatar.startswith("/media/"):
+            rel_key = raw_avatar[len("/media/") :].lstrip("/")
+            if rel_key and default_storage.exists(rel_key):
+                with default_storage.open(rel_key, "rb") as fh:
+                    raw_bytes = fh.read(5_000_000)
+    except Exception:
+        raw_bytes = None
+
+    if not raw_bytes:
+        return HttpResponse(status=404)
+
+    jpeg_bytes = convert_image_bytes_to_jpeg(raw_bytes, square_size=360, quality=88)
+    if not jpeg_bytes:
+        return HttpResponse(status=404)
+
+    resp = HttpResponse(jpeg_bytes, content_type="image/jpeg")
+    resp["Cache-Control"] = "public, max-age=3600, s-maxage=86400"
+    return resp
+
+
 @profiles_router.get(
     "/creators/{username}/watch",
     response=CreatorWatchResponseSchema,
@@ -1929,6 +1977,7 @@ def get_creator_watch_queue(
                 cdn_video_src=resolved_video,
                 hls_url=resolve_cdn_hls_url(clip.resolved_hls_url, request=request),
                 poster_url=resolve_cdn_poster_url(clip.resolved_poster_url),
+                aspect_ratio=(clip.aspect_ratio or "9:16"),
                 scholar=creator_display,
                 scholar_slug=creator.username,
                 speaker_citation=_extract_speaker_citation(clip, creator_display),

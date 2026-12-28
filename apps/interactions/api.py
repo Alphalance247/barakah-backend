@@ -1079,6 +1079,7 @@ def get_saved_watch_queue(
                 cdn_video_src=resolved_video,
                 hls_url=resolve_cdn_hls_url(clip.resolved_hls_url, request=request),
                 poster_url=resolve_cdn_poster_url(clip.resolved_poster_url),
+                aspect_ratio=(clip.aspect_ratio or "9:16"),
                 scholar=uploader_name,
                 scholar_slug=uploader_slug,
                 speaker_citation=speaker_citation,

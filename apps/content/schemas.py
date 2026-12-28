@@ -7,7 +7,7 @@ from apps.feed.schemas import FeedClipSchema
 
 class SubmitClipInput(Schema):
     format: Literal["REEL", "POST"] = "REEL"
-    aspect_ratio: Literal["9:16", "1:1"] = "9:16"
+    aspect_ratio: Literal["9:16", "1:1", "fill", "fit"] = "fill"
     caption: str = Field(..., min_length=1, max_length=1000)
     upload_ids: list[str] = Field(..., min_length=1, max_length=10)
     topics: list[str] = Field(default_factory=lambda: ["Quran Tadabbur"])

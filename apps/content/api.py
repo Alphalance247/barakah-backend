@@ -547,8 +547,13 @@ def get_clip_share_preview(request: HttpRequest, response: HttpResponse, clip_id
         for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif")
     )
     poster_url = resolve_cdn_poster_url(clip.resolved_poster_url)
-    thumbnail_url = resolve_cdn_thumbnail_url(clip.thumbnail_url, clip.resolved_poster_url)
-    image_src = resolve_cdn_poster_url(raw_video) if is_image_post else poster_url
+    if not poster_url or poster_url.lower().split("?")[0].endswith(".webp"):
+        from apps.moderation.media import ensure_clip_poster_url
+
+        poster_url = ensure_clip_poster_url(clip) or poster_url
+
+    thumbnail_url = resolve_cdn_thumbnail_url(clip.thumbnail_url, poster_url or clip.resolved_poster_url)
+    image_src = poster_url or (resolve_cdn_poster_url(raw_video) if is_image_post else "")
 
     creator = clip.creator
     display_name = (
@@ -1129,6 +1134,7 @@ def get_library_watch_queue(
                 cdn_video_src=resolved_video,
                 hls_url=resolve_cdn_hls_url(clip.resolved_hls_url, request=request),
                 poster_url=resolve_cdn_poster_url(clip.resolved_poster_url),
+                aspect_ratio=(clip.aspect_ratio or "9:16"),
                 scholar=uploader_name,
                 scholar_slug=uploader_slug,
                 speaker_citation=speaker_citation,

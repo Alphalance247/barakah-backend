@@ -11,6 +11,7 @@ class FeedClipSchema(Schema):
     cdn_video_src: str
     hls_url: str = ""
     poster_url: str
+    aspect_ratio: str = "9:16"
     scholar: str
     scholar_slug: str
     speaker_citation: str = ""

@@ -706,4 +706,24 @@ class LibraryPaginationAndMindfulCapTests(TestCase):
         res_bad = self.client.get("/api/v1/content/clips/not-a-uuid/preview")
         self.assertEqual(res_bad.status_code, 404)
 
+    def test_creator_og_avatar_endpoint_and_webp_to_jpeg_conversion(self):
+        from apps.moderation.media import convert_image_bytes_to_jpeg
+        from PIL import Image
+        import io
+
+        # WebP image converts cleanly to a square 360x360 JPEG for Open Graph cards
+        buf = io.BytesIO()
+        Image.new("RGBA", (600, 400), (15, 92, 77, 255)).save(buf, format="WEBP")
+        jpeg_bytes = convert_image_bytes_to_jpeg(buf.getvalue(), square_size=360)
+        self.assertIsNotNone(jpeg_bytes)
+        with Image.open(io.BytesIO(jpeg_bytes)) as out_im:
+            self.assertEqual(out_im.format, "JPEG")
+            self.assertEqual(out_im.size, (360, 360))
+
+        # Creator without avatar returns 404 cleanly so OG image falls back to initials
+        res = self.client.get(
+            f"/api/v1/profiles/creators/{self.creator.username}/og-avatar.jpg"
+        )
+        self.assertEqual(res.status_code, 404)
+
 

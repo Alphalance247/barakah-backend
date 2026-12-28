@@ -222,6 +222,184 @@ def make_webp_thumbnail_bytes(
         return None
 
 
+def convert_image_bytes_to_jpeg(
+    image_bytes: bytes,
+    *,
+    max_side: int = VIDEO_POSTER_MAX_SIDE_PX,
+    square_size: int | None = None,
+    quality: int = 86,
+) -> bytes | None:
+    """
+    Converts any Pillow-supported image (JPEG, PNG, WebP, GIF, AVIF) into a clean
+    baseline RGB JPEG so Open Graph image renderers (`next/og`) always decode it reliably.
+    """
+    if not image_bytes:
+        return None
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode == "RGBA":
+                bg = Image.new("RGB", img.size, (15, 25, 22))
+                bg.paste(img, mask=img.split()[-1])
+                img = bg
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            if square_size:
+                img = ImageOps.fit(
+                    img,
+                    (square_size, square_size),
+                    method=Image.Resampling.LANCZOS,
+                )
+            else:
+                img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=quality, optimize=True)
+            data = buf.getvalue()
+            return data if data else None
+    except Exception:
+        logger.warning("JPEG conversion failed", exc_info=True)
+        return None
+
+
+def extract_video_poster_from_url(
+    video_url: str,
+    *,
+    duration_seconds: int = 10,
+    timeout_seconds: int = 12,
+) -> bytes | None:
+    """
+    Fast on-demand JPEG frame capture using ffmpeg byte-range seeking directly against
+    an HTTP/CloudFront URL (or local file path). Captures a crisp frame in ~0.5-1.5s.
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    clean_url = (video_url or "").strip()
+    if not ffmpeg_bin or not clean_url:
+        return None
+
+    seek_sec = min(2.0, max(0.3, (duration_seconds or 10) * 0.12))
+    if duration_seconds and duration_seconds < 2:
+        seek_sec = 0.0
+
+    with tempfile.TemporaryDirectory(prefix="barakah_og_") as tmpdir:
+        out_path = Path(tmpdir) / "poster.jpg"
+        for try_seek in (seek_sec, 0.0):
+            try:
+                cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-ss",
+                    f"{try_seek:.2f}",
+                    "-i",
+                    clean_url,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    (
+                        f"scale='min({VIDEO_POSTER_MAX_SIDE_PX},iw)':"
+                        f"'min({VIDEO_POSTER_MAX_SIDE_PX},ih)':"
+                        "force_original_aspect_ratio=decrease"
+                    ),
+                    "-q:v",
+                    "3",
+                    str(out_path),
+                ]
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
+                if res.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+                    return out_path.read_bytes()
+            except Exception:
+                logger.warning("On-demand ffmpeg poster capture failed for %s", clean_url[:80])
+                continue
+    return None
+
+
+def ensure_clip_poster_url(clip) -> str:
+    """
+    Ensures an approved Clip has a persistent JPEG `poster_url` (and 480px WebP `thumbnail_url`)
+    stored in default_storage/S3 so social previews and grid cards never fall back to blanks.
+    Runs lazily on first preview request for older clips that predate automatic poster capture.
+    """
+    from django.core.files.base import ContentFile
+    from apps.common.cdn import resolve_cdn_poster_url, resolve_cdn_video_url
+    from apps.content.models import Clip
+
+    existing = resolve_cdn_poster_url(clip.resolved_poster_url)
+    if existing and not existing.lower().split("?")[0].endswith(".webp"):
+        return existing
+
+    raw_video = (clip.resolved_video_url or "").strip()
+    if not raw_video:
+        return existing
+
+    resolved_src = resolve_cdn_video_url(raw_video)
+    if not resolved_src:
+        return existing
+
+    is_image_post = clip.format == Clip.FormatChoices.POST or any(
+        resolved_src.lower().split("?")[0].endswith(ext)
+        for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif")
+    )
+
+    jpeg_bytes: bytes | None = None
+    if is_image_post:
+        if any(
+            resolved_src.lower().split("?")[0].endswith(ext)
+            for ext in (".jpg", ".jpeg", ".png")
+        ):
+            return resolved_src
+        # Convert WebP/AVIF image post once to JPEG for Open Graph compatibility
+        try:
+            import urllib.request
+
+            req = urllib.request.Request(
+                resolved_src, headers={"User-Agent": "BarakahPreviewBot/1.0"}
+            )
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                jpeg_bytes = convert_image_bytes_to_jpeg(resp.read())
+        except Exception:
+            return existing or resolved_src
+    else:
+        jpeg_bytes = extract_video_poster_from_url(
+            resolved_src,
+            duration_seconds=int(clip.duration_seconds or 10),
+        )
+
+    if not jpeg_bytes:
+        return existing
+
+    try:
+        poster_key = f"posters/auto/{clip.id}.jpg"
+        if default_storage.exists(poster_key):
+            default_storage.delete(poster_key)
+        saved_poster = default_storage.save(poster_key, ContentFile(jpeg_bytes))
+        poster_url = resolve_cdn_poster_url(default_storage.url(saved_poster))
+
+        update_kwargs: dict[str, str] = {"poster_url": poster_url}
+        if not (clip.thumbnail_url or "").strip():
+            webp_bytes = make_webp_thumbnail_bytes(jpeg_bytes)
+            if webp_bytes:
+                thumb_key = f"thumbs/auto/{clip.id}.webp"
+                if default_storage.exists(thumb_key):
+                    default_storage.delete(thumb_key)
+                saved_thumb = default_storage.save(thumb_key, ContentFile(webp_bytes))
+                update_kwargs["thumbnail_url"] = resolve_cdn_poster_url(
+                    default_storage.url(saved_thumb)
+                )
+
+        Clip.objects.filter(id=clip.id).update(**update_kwargs)
+        clip.poster_url = poster_url
+        if "thumbnail_url" in update_kwargs:
+            clip.thumbnail_url = update_kwargs["thumbnail_url"]
+        return poster_url
+    except Exception:
+        logger.warning("Failed to persist on-demand poster for clip %s", clip.id, exc_info=True)
+        return existing
+
+
 def _build_hls_ladder(width: int, height: int) -> list[dict]:
     """
     Builds an adaptive multi-bitrate HLS ladder tailored to the source orientation & resolution
