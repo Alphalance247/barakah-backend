@@ -8,12 +8,41 @@ import random
 from django.utils import timezone
 from apps.accounts.models import User
 
-DEFAULT_DAILY_UPLOAD_LIMIT = 10
+# ---------------------------------------------------------------------------
+# Daily limits
+#
+# There are TWO distinct limits, because a user and the storage layer count
+# different things. A carousel is one post to the person making it, but ten
+# files to `/upload-media`. Enforcing a single counter in units of files meant
+# one 10-image carousel consumed an entire day's allowance, and a user with any
+# prior upload got a 429 partway through posting it.
+#
+#   * POST limit  - the product rule, enforced in `/content/submit`, counted in
+#                   Clip rows. This is the number a person actually experiences.
+#   * UPLOAD limit - an abuse ceiling, enforced in `/upload-media`, counted in
+#                   files. Deliberately generous: it exists to stop someone
+#                   pumping bytes into quarantine storage, not to limit posting.
+#                   Sized to cover a full day of max-size carousels plus
+#                   headroom for retries and swapped-out images.
+# ---------------------------------------------------------------------------
+
+MAX_CAROUSEL_IMAGES = 10
+
+DEFAULT_DAILY_POST_LIMIT = 5
+
+DAILY_POST_LIMITS: dict[str, int] = {
+    User.TrustLevel.RESTRICTED: 3,
+    User.TrustLevel.NEW: 5,
+    User.TrustLevel.TRUSTED: 10,
+    User.TrustLevel.SUSPENDED: 0,
+}
+
+DEFAULT_DAILY_UPLOAD_LIMIT = 70
 
 DAILY_UPLOAD_LIMITS: dict[str, int] = {
-    User.TrustLevel.RESTRICTED: DEFAULT_DAILY_UPLOAD_LIMIT,
-    User.TrustLevel.NEW: DEFAULT_DAILY_UPLOAD_LIMIT,
-    User.TrustLevel.TRUSTED: DEFAULT_DAILY_UPLOAD_LIMIT,
+    User.TrustLevel.RESTRICTED: 45,   # 3 posts x 10 images + headroom
+    User.TrustLevel.NEW: 70,          # 5 posts x 10 images + headroom
+    User.TrustLevel.TRUSTED: 120,     # 10 posts x 10 images + headroom
     User.TrustLevel.SUSPENDED: 0,
 }
 
@@ -36,16 +65,59 @@ def get_active_strikes_count(user: User) -> int:
 
 
 def get_daily_upload_limit(user: User) -> int:
+    """Files per 24h. An abuse ceiling, not the posting rule — see module notes."""
     if user.is_staff or user.is_superuser:
-        return 100
+        return 500
     return DAILY_UPLOAD_LIMITS.get(user.trust_level, DEFAULT_DAILY_UPLOAD_LIMIT)
 
 
+def get_daily_post_limit(user: User) -> int:
+    """Posts per 24h. The rule a person actually experiences."""
+    if user.is_staff or user.is_superuser:
+        return 100
+    return DAILY_POST_LIMITS.get(user.trust_level, DEFAULT_DAILY_POST_LIMIT)
+
+
 def count_uploads_last_24h(user: User) -> int:
+    """
+    Files sent to quarantine in the last 24h.
+
+    PURGED rows are excluded: those files no longer exist in storage, so holding
+    them against the ceiling would punish a user for an abandoned or cleaned-up
+    upload. Without this, a carousel that failed partway through left orphans
+    that kept the user locked out for a full day, and every retry made it worse.
+    """
     from apps.content.models import UploadedMedia
 
     cutoff = timezone.now() - timedelta(hours=24)
-    return UploadedMedia.objects.filter(owner=user, created_at__gte=cutoff).count()
+    return (
+        UploadedMedia.objects.filter(owner=user, created_at__gte=cutoff)
+        .exclude(status=UploadedMedia.Status.PURGED)
+        .count()
+    )
+
+
+def count_posts_last_24h(user: User) -> int:
+    """
+    Submissions created in the last 24h, whatever their verification outcome.
+
+    Rejected posts still count. Not counting them would make rejection a free
+    retry and hand spammers an unbounded budget; the limit is per-day, so an
+    honest mistake costs a slot until tomorrow and nothing more. DRAFTs are
+    excluded because they were never submitted.
+
+    Deleted posts also still count (hence `all_objects`): if deleting freed the
+    slot, the daily limit could be sidestepped indefinitely by posting and
+    deleting in a loop.
+    """
+    from apps.content.models import Clip
+
+    cutoff = timezone.now() - timedelta(hours=24)
+    return (
+        Clip.all_objects.filter(creator=user, created_at__gte=cutoff)
+        .exclude(verification_status=Clip.VerificationStatus.DRAFT)
+        .count()
+    )
 
 
 def compute_report_weight(reporter: User) -> Decimal:

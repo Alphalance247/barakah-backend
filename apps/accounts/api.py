@@ -1099,7 +1099,10 @@ def _serialize_my_profile_tab_page(
         ]
     elif clean_tab == "saved":
         # SQL-level distinct saved clip pagination (scales cleanly to 100k+ saved clips)
-        saved_base = SavedClip.objects.filter(user=user)
+        # Starts at SavedClip, so Clip's default manager does not filter here:
+        # exclude creator-deleted clips explicitly, and keep the count in step
+        # with the rows actually returned.
+        saved_base = SavedClip.objects.filter(user=user, clip__deleted_at__isnull=True)
         total_count = saved_base.values("clip_id").distinct().count()
         page_rows = list(
             saved_base.values("clip_id")
@@ -1486,8 +1489,12 @@ def delete_my_account(
     keys_to_delete: list[str] = []
 
     with transaction.atomic():
+        # all_objects: soft-deleted clips must be swept up too, or account
+        # deletion would leave their rows and S3 media behind forever.
         user_clips = list(
-            Clip.objects.filter(creator=user).only("id", "video_file", "poster_image")
+            Clip.all_objects.filter(creator=user).only(
+                "id", "video_file", "poster_image"
+            )
         )
         user_clip_ids = {c.id for c in user_clips}
 
@@ -1550,17 +1557,19 @@ def delete_my_account(
         # Permanently delete the User row (cascades all owned clips, collections, saves, follows, sessions, OTPs)
         user.delete()
 
-        # Only delete S3 media keys that are no longer referenced by ANY remaining clip or media asset
+        # Only delete S3 media keys that are no longer referenced by ANY remaining clip or media asset.
+        # all_objects: a soft-deleted clip still points at its media, so it has
+        # to count as a reference or we would delete a file still in use.
         if candidate_media_keys:
             still_referenced_videos = set(
-                Clip.objects.filter(video_file__in=candidate_media_keys).values_list(
-                    "video_file", flat=True
-                )
+                Clip.all_objects.filter(
+                    video_file__in=candidate_media_keys
+                ).values_list("video_file", flat=True)
             )
             still_referenced_posters = set(
-                Clip.objects.filter(poster_image__in=candidate_media_keys).values_list(
-                    "poster_image", flat=True
-                )
+                Clip.all_objects.filter(
+                    poster_image__in=candidate_media_keys
+                ).values_list("poster_image", flat=True)
             )
             still_referenced_assets = set(
                 ClipMediaAsset.objects.filter(

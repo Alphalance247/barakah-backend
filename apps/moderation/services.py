@@ -67,6 +67,46 @@ def read_quarantine_bytes(storage_key: str) -> bytes:
         return fh.read()
 
 
+def purge_quarantined_media(uploads, *, reason: str = "") -> int:
+    """
+    Deletes quarantine objects for `uploads` and marks the rows PURGED.
+
+    This is the single place `UploadedMedia.Status.PURGED` is assigned. Before
+    it existed the status was declared on the model but never used by any code
+    path, so quarantine files for abandoned and rejected uploads were kept
+    forever and kept counting against the uploader's daily file ceiling.
+
+    Already-PURGED rows are skipped, so this is safe to re-run. Storage errors
+    are logged rather than raised: the row is still marked PURGED, because a
+    file we cannot delete is not a reason to keep charging the user for it.
+    Returns the number of rows purged.
+    """
+    uploads = [u for u in uploads if u.status != UploadedMedia.Status.PURGED]
+    if not uploads:
+        return 0
+
+    q_storage = get_quarantine_storage()
+    for upload in uploads:
+        if not upload.storage_key:
+            continue
+        try:
+            q_storage.delete(upload.storage_key)
+        except Exception:
+            logger.warning(
+                "Could not remove quarantine object %s while purging (%s)",
+                upload.storage_key,
+                reason or "no reason given",
+            )
+
+    purged = UploadedMedia.objects.filter(id__in=[u.id for u in uploads]).update(
+        status=UploadedMedia.Status.PURGED,
+        updated_at=timezone.now(),
+    )
+    if purged:
+        logger.info("Purged %s quarantined upload(s) (%s)", purged, reason or "unspecified")
+    return purged
+
+
 def create_quarantine_preview_token(media_id: str, viewer_user_id: str) -> str:
     """Creates a short-lived signed token allowing only the owner or staff to preview quarantined media."""
     return signing.dumps(
@@ -120,7 +160,7 @@ def get_media_preview_url(
 def set_step(clip: Clip, step: StepKey) -> None:
     """Updates the user-facing verification progress step (R-2) without changing approval status."""
     now = timezone.now()
-    Clip.objects.filter(id=clip.id).update(
+    Clip.all_objects.filter(id=clip.id).update(
         verification_step=step,
         step_started_at=now,
     )
@@ -326,7 +366,7 @@ def _record_published_media_in_db(
             pass
 
     if update_fields:
-        Clip.objects.filter(id=clip.id).update(
+        Clip.all_objects.filter(id=clip.id).update(
             **{f: getattr(clip, f) for f in update_fields}
         )
 
@@ -348,7 +388,7 @@ def publish(clip: Clip, *, by: str = "pipeline") -> Clip:
     ) = _upload_quarantined_media_to_public(clip)
 
     with transaction.atomic():
-        locked = Clip.objects.select_for_update().select_related("creator").get(id=clip.id)
+        locked = Clip.all_objects.select_for_update().select_related("creator").get(id=clip.id)
         was_already_approved = locked.verification_status == Clip.VerificationStatus.APPROVED
 
         _record_published_media_in_db(
@@ -458,7 +498,7 @@ def propose_rejection(
     priority = 20 if is_duplicate_confirmed else 55
 
     with transaction.atomic():
-        locked = Clip.objects.select_for_update().get(id=clip.id)
+        locked = Clip.all_objects.select_for_update().get(id=clip.id)
         locked.verification_status = Clip.VerificationStatus.AUTO_REJECTED
         locked.verification_step = "finalising"
         locked.rejection_code = code
@@ -520,7 +560,7 @@ def send_to_review(
 ) -> ReviewTask:
     """Moves a clip to NEEDS_REVIEW and opens a human review task."""
     with transaction.atomic():
-        locked = Clip.objects.select_for_update().get(id=clip.id)
+        locked = Clip.all_objects.select_for_update().get(id=clip.id)
         if locked.verification_status not in (
             Clip.VerificationStatus.APPROVED,
             Clip.VerificationStatus.HIDDEN_PENDING_REVIEW,
@@ -555,7 +595,7 @@ def send_to_review(
 
 def mark_technical_error(clip: Clip, note: str = "") -> Clip:
     """Marks a corrupted/unreadable file as DRAFT with code=TECHNICAL (not a content rejection, no strike)."""
-    Clip.objects.filter(id=clip.id).update(
+    Clip.all_objects.filter(id=clip.id).update(
         verification_status=Clip.VerificationStatus.DRAFT,
         verification_step="file_check",
         rejection_code="TECHNICAL",
@@ -589,7 +629,7 @@ def _finalize_human_rejection(
     now = timezone.now()
 
     with transaction.atomic():
-        locked = Clip.objects.select_for_update().select_related("creator").get(id=clip.id)
+        locked = Clip.all_objects.select_for_update().select_related("creator").get(id=clip.id)
         locked.verification_status = final_status
         locked.rejection_code = clean_code
         locked.rejection_part = clean_part
@@ -613,7 +653,16 @@ def _finalize_human_rejection(
         )
 
         # Record human-confirmed rejection hash so future exact duplicates are caught cheaply
+        quarantined_to_purge: list[UploadedMedia] = []
         for att in ClipUploadAttachment.objects.filter(clip=locked).select_related("media"):
+            # A finally-rejected clip will never be published, so its quarantine
+            # copy is dead weight: it can never be served, yet it was being kept
+            # forever and counted against the uploader's daily file ceiling.
+            if att.media.status in (
+                UploadedMedia.Status.UPLOADED,
+                UploadedMedia.Status.ATTACHED,
+            ):
+                quarantined_to_purge.append(att.media)
             if att.media.sha256:
                 FingerprintDecision.objects.update_or_create(
                     sha256=att.media.sha256,
@@ -633,6 +682,16 @@ def _finalize_human_rejection(
                     default_storage.delete(att.media.public_key)
                 except Exception:
                     logger.warning("Could not delete public object %s on clip removal", att.media.public_key)
+
+        if quarantined_to_purge:
+            # After commit: a rollback must not leave rows pointing at files we
+            # already deleted. Duplicate detection is unaffected because the
+            # sha256 lives on in FingerprintDecision above.
+            transaction.on_commit(
+                lambda media=list(quarantined_to_purge): purge_quarantined_media(
+                    media, reason=f"clip {clip.id} finalized as {final_status}"
+                )
+            )
 
         if strike and locked.creator_id:
             Strike.objects.create(
@@ -771,7 +830,7 @@ def reject(
 
 def hide(clip: Clip, *, by: str = "reports") -> Clip:
     """Temporarily hides a previously approved clip while reports are reviewed."""
-    Clip.objects.filter(id=clip.id).update(
+    Clip.all_objects.filter(id=clip.id).update(
         verification_status=Clip.VerificationStatus.HIDDEN_PENDING_REVIEW
     )
     clip.refresh_from_db()

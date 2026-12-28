@@ -36,6 +36,15 @@ class DiscardUploadsOutput(Schema):
     discarded: int
 
 
+class DeleteClipOutput(Schema):
+    status: str
+    clip_id: str
+    message: str
+    deleted_at_iso: str = ""
+    # When the grace period ends. The client shows an undo affordance until then.
+    restore_until_iso: str = ""
+
+
 class LibraryPopularClipSchema(Schema):
     id: str
     filter_key: str

@@ -97,7 +97,10 @@ def _serialize_collection(
     Serializes a user's private Collection using SQL counts and ONLY the top 4 clip thumbnails
     (never scans thousands of items or forces <video> covers on the client).
     """
-    col_qs = SavedClip.objects.filter(user=col.owner, collection=col)
+    # Joins to Clip from SavedClip, so the deleted filter must be explicit.
+    col_qs = SavedClip.objects.filter(
+        user=col.owner, collection=col, clip__deleted_at__isnull=True
+    )
     real_count = col_qs.values("clip_id").distinct().count()
     preview_items = list(
         col_qs.select_related("clip").order_by("-created_at")[:12]
@@ -849,7 +852,10 @@ def list_saved_and_collections(
     if safe_offset == 0:
         total_collections_count = all_user_collections.count()
         total_saved_reels_count = (
-            SavedClip.objects.filter(user=user).values("clip_id").distinct().count()
+            SavedClip.objects.filter(user=user, clip__deleted_at__isnull=True)
+            .values("clip_id")
+            .distinct()
+            .count()
         )
         active_reminders_count = all_user_collections.filter(reminder_enabled=True).count()
         total_items = total_saved_reels_count
@@ -877,7 +883,10 @@ def list_saved_and_collections(
         first_reminder_col = None
 
     # Filter saved reels & paginate DISTINCT clip_ids strictly in SQL (scales cleanly to 100k+ saves)
-    saved_clips_qs = SavedClip.objects.filter(user=user)
+    # `clip__deleted_at__isnull=True` is explicit because this query starts at
+    # SavedClip and joins to Clip, so Clip's default manager does not apply:
+    # without it, a post its creator deleted would still sit in people's saves.
+    saved_clips_qs = SavedClip.objects.filter(user=user, clip__deleted_at__isnull=True)
     if clean_col_id:
         col_uuid = parse_uuid_or_none(clean_col_id)
         if col_uuid is None:

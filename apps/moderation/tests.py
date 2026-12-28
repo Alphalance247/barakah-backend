@@ -14,6 +14,7 @@ from pathlib import Path
 import tempfile
 from unittest.mock import patch
 
+from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, TestCase, override_settings
 from django.utils import timezone
@@ -21,7 +22,7 @@ from PIL import Image
 
 from apps.accounts.auth import create_access_token
 from apps.accounts.models import User
-from apps.content.models import Clip, UploadedMedia
+from apps.content.models import Clip, ClipUploadAttachment, UploadedMedia
 from apps.moderation.ai.client import AiResult
 from apps.moderation.decision import (
     AiVerdict,
@@ -122,6 +123,12 @@ class DecisionEngineTests(TestCase):
 @override_settings(MODERATION_SYNC_MODE=True)
 class ModerationEndToEndTests(TestCase):
     def setUp(self):
+        # Rate-limit counters live in the shared cache and are keyed by user +
+        # time bucket, not by test. Without this, the number of requests one
+        # test makes can push an unrelated later test over a 429.
+        cache.clear()
+        self.addCleanup(cache.clear)
+
         self._tmp_dir = tempfile.TemporaryDirectory()
         self._storage_override = override_settings(
             STORAGES={
@@ -219,8 +226,31 @@ class ModerationEndToEndTests(TestCase):
         self.assertEqual(res.status_code, 403)
         self.assertEqual(res.json()["code"], "EMAIL_NOT_VERIFIED")
 
-    def test_daily_upload_limit_is_10_for_all_active_users(self):
-        from apps.moderation.trust import get_daily_upload_limit
+    def test_daily_post_limit_scales_with_trust_level(self):
+        from apps.moderation.trust import get_daily_post_limit
+
+        expected = {
+            User.TrustLevel.RESTRICTED: 3,
+            User.TrustLevel.NEW: 5,
+            User.TrustLevel.TRUSTED: 10,
+            User.TrustLevel.SUSPENDED: 0,
+        }
+        for level, limit in expected.items():
+            self.uploader.trust_level = level
+            self.assertEqual(get_daily_post_limit(self.uploader), limit)
+
+    def test_file_ceiling_always_exceeds_a_full_day_of_max_carousels(self):
+        """
+        The regression this guards: the file ceiling used to equal the carousel
+        cap (10), so a single 10-image carousel consumed a whole day's quota and
+        any user with one prior upload got a 429 midway through posting it.
+        The ceiling must always leave room for every post a tier may make.
+        """
+        from apps.moderation.trust import (
+            MAX_CAROUSEL_IMAGES,
+            get_daily_post_limit,
+            get_daily_upload_limit,
+        )
 
         for level in (
             User.TrustLevel.RESTRICTED,
@@ -228,10 +258,163 @@ class ModerationEndToEndTests(TestCase):
             User.TrustLevel.TRUSTED,
         ):
             self.uploader.trust_level = level
-            self.assertEqual(get_daily_upload_limit(self.uploader), 10)
+            needed = get_daily_post_limit(self.uploader) * MAX_CAROUSEL_IMAGES
+            self.assertGreaterEqual(
+                get_daily_upload_limit(self.uploader),
+                needed,
+                f"{level} cannot upload the files its own post limit allows",
+            )
 
         self.uploader.trust_level = User.TrustLevel.SUSPENDED
         self.assertEqual(get_daily_upload_limit(self.uploader), 0)
+
+    def test_ten_image_carousel_survives_a_prior_upload(self):
+        """
+        THE ORIGINAL BUG. The daily quota was counted in files with a limit of
+        10, and the carousel cap is also 10. So a user with even one earlier
+        upload hit 429 on the tenth image, leaving nine orphans in quarantine
+        that kept counting for 24h and made every retry worse.
+        """
+        from apps.content.models import UploadedMedia
+
+        # One earlier upload, as any returning user would have.
+        self.assertEqual(self._upload_image(self.uploader).status_code, 200)
+
+        upload_ids = []
+        for i in range(10):
+            res = self._upload_image(self.uploader, color=(10 + i * 7, 90, 70))
+            self.assertEqual(
+                res.status_code,
+                200,
+                f"image {i + 1} of a 10-image carousel was rejected: {res.content!r}",
+            )
+            upload_ids.append(res.json()["upload_id"])
+
+        res = self.client.post(
+            "/api/v1/content/submit",
+            data=json.dumps(
+                {
+                    "format": "POST",
+                    "aspect_ratio": "fit",
+                    "caption": "Ten reflections on patience",
+                    "upload_ids": upload_ids,
+                    "topics": ["Quran & Tafsir"],
+                }
+            ),
+            content_type="application/json",
+            **self._auth(self.uploader),
+        )
+        self.assertEqual(res.status_code, 200)
+        clip = Clip.objects.get(id=res.json()["submission_id"])
+        self.assertEqual(
+            ClipUploadAttachment.objects.filter(clip=clip).count(),
+            10,
+            "all ten carousel images should be attached",
+        )
+        self.assertEqual(
+            UploadedMedia.objects.filter(
+                owner=self.uploader, status=UploadedMedia.Status.UPLOADED
+            ).count(),
+            1,
+            "only the unrelated earlier upload should be left unattached",
+        )
+
+    def test_daily_post_limit_counts_posts_not_files(self):
+        """A NEW-tier user gets 5 posts a day, each of which may be a carousel."""
+        from apps.moderation.trust import get_daily_post_limit
+
+        limit = get_daily_post_limit(self.uploader)
+        for n in range(limit):
+            uid = self._upload_image(
+                self.uploader, color=(20 + n * 9, 80, 60)
+            ).json()["upload_id"]
+            res = self._submit_single(uid, caption=f"Reflection {n + 1}")
+            self.assertEqual(res.status_code, 200, f"post {n + 1} should be allowed")
+
+        uid = self._upload_image(self.uploader, color=(200, 30, 30)).json()["upload_id"]
+        res = self._submit_single(uid, caption="One too many")
+        self.assertEqual(res.status_code, 429)
+        self.assertEqual(res.json()["code"], "DAILY_POST_LIMIT_REACHED")
+
+    def test_discarding_a_failed_batch_releases_quota_and_files(self):
+        from apps.content.models import UploadedMedia
+        from apps.moderation.services import get_quarantine_storage
+        from apps.moderation.trust import count_uploads_last_24h
+
+        ids = [
+            self._upload_image(self.uploader, color=(30 + i * 20, 70, 60)).json()[
+                "upload_id"
+            ]
+            for i in range(3)
+        ]
+        self.assertEqual(count_uploads_last_24h(self.uploader), 3)
+        keys = list(
+            UploadedMedia.objects.filter(id__in=ids).values_list("storage_key", flat=True)
+        )
+        storage = get_quarantine_storage()
+        for key in keys:
+            self.assertTrue(storage.exists(key))
+
+        res = self.client.post(
+            "/api/v1/content/discard-uploads",
+            data=json.dumps({"upload_ids": ids}),
+            content_type="application/json",
+            **self._auth(self.uploader),
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["discarded"], 3)
+
+        for upload in UploadedMedia.objects.filter(id__in=ids):
+            self.assertEqual(upload.status, UploadedMedia.Status.PURGED)
+        for key in keys:
+            self.assertFalse(storage.exists(key), f"{key} should be gone from quarantine")
+        self.assertEqual(
+            count_uploads_last_24h(self.uploader),
+            0,
+            "purged uploads must stop counting against the daily ceiling",
+        )
+
+    def test_discard_cannot_touch_another_users_or_attached_media(self):
+        from apps.content.models import UploadedMedia
+
+        victim_id = self._upload_image(self.other_user).json()["upload_id"]
+        attached_id = self._upload_image(self.uploader, color=(44, 99, 88)).json()[
+            "upload_id"
+        ]
+        self.assertEqual(self._submit_single(attached_id).status_code, 200)
+
+        res = self.client.post(
+            "/api/v1/content/discard-uploads",
+            data=json.dumps({"upload_ids": [victim_id, attached_id]}),
+            content_type="application/json",
+            **self._auth(self.uploader),
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["discarded"], 0)
+        self.assertNotEqual(
+            UploadedMedia.objects.get(id=victim_id).status,
+            UploadedMedia.Status.PURGED,
+        )
+        self.assertNotEqual(
+            UploadedMedia.objects.get(id=attached_id).status,
+            UploadedMedia.Status.PURGED,
+        )
+
+    def _submit_single(self, upload_id: str, caption: str = "A short reflection"):
+        return self.client.post(
+            "/api/v1/content/submit",
+            data=json.dumps(
+                {
+                    "format": "POST",
+                    "aspect_ratio": "fit",
+                    "caption": caption,
+                    "upload_ids": [upload_id],
+                    "topics": ["Quran & Tafsir"],
+                }
+            ),
+            content_type="application/json",
+            **self._auth(self.uploader),
+        )
 
     def test_quarantine_ownership_isolation(self):
         up_res = self._upload_image(self.uploader)

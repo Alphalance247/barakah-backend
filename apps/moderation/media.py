@@ -390,7 +390,7 @@ def ensure_clip_poster_url(clip) -> str:
                     default_storage.url(saved_thumb)
                 )
 
-        Clip.objects.filter(id=clip.id).update(**update_kwargs)
+        Clip.all_objects.filter(id=clip.id).update(**update_kwargs)
         clip.poster_url = poster_url
         if "thumbnail_url" in update_kwargs:
             clip.thumbnail_url = update_kwargs["thumbnail_url"]
@@ -629,7 +629,7 @@ def enqueue_hls_packaging(clip_id: str, video_bytes: bytes, suffix: str = ".mp4"
                 video_bytes, clip_id=str(clip_id), suffix=suffix
             )
             if manifest_url:
-                Clip.objects.filter(id=clip_id).update(hls_manifest_url=manifest_url)
+                Clip.all_objects.filter(id=clip_id).update(hls_manifest_url=manifest_url)
                 logger.info(
                     "HLS adaptive manifest packaged for clip %s -> %s",
                     clip_id,

@@ -32,6 +32,7 @@ class ClipAdmin(admin.ModelAdmin):
         "views_count",
         "saves_count",
         "created_at",
+        "is_deleted_by_creator",
     )
     list_filter = (
         "verification_status",
@@ -40,7 +41,20 @@ class ClipAdmin(admin.ModelAdmin):
         "format",
         "allow_tadabbur",
         "share_global_explore",
+        "deleted_at",
     )
+
+    def get_queryset(self, request):
+        """
+        Show creator-deleted clips here. The default manager hides them so no
+        public surface can serve one, but moderation still needs to see a clip
+        a user removed while it was under review.
+        """
+        return Clip.all_objects.get_queryset()
+
+    @admin.display(boolean=True, description="Deleted by creator")
+    def is_deleted_by_creator(self, obj) -> bool:
+        return obj.deleted_at is not None
     list_editable = ("is_popular_this_week", "filter_key")
     search_fields = (
         "title",

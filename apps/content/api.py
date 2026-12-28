@@ -2,6 +2,8 @@
 Database-backed API endpoints for 2-Step Content Upload (/api/v1/content/)
 and Topic Library Discovery, Filtering & Sorting (/api/v1/library/).
 """
+from datetime import timedelta
+import logging
 import re
 import uuid
 from django.conf import settings
@@ -59,6 +61,7 @@ from apps.moderation.trust import (
 )
 from .models import Clip, ClipMediaAsset, ClipUploadAttachment, UploadedMedia
 from .schemas import (
+    DeleteClipOutput,
     DiscardUploadsInput,
     DiscardUploadsOutput,
     SubmitClipInput,
@@ -72,12 +75,19 @@ from .schemas import (
     ClipSharePreviewSchema,
 )
 
+logger = logging.getLogger(__name__)
+
 content_router = Router()
 library_router = Router()
 
 # Upper bound on ids accepted by /discard-uploads. Matches the schema's cap and
 # keeps a hostile caller from sending an unbounded id list.
 MAX_DISCARD_UPLOAD_IDS = 20
+
+# How long a creator-deleted post is retained before `purge_deleted_clips`
+# destroys it. The post is invisible to everyone for the whole window; this is
+# only how long an undo stays possible.
+CLIP_DELETE_GRACE_DAYS = 30
 
 
 def _format_duration_mmss(seconds: int) -> str:
@@ -586,6 +596,117 @@ def submit_clip_appeal(request: HttpRequest, clip_id: str, payload: AppealInput)
         "appeal_id": str(appeal.id),
         "message": "Your request for a second review has been received. A different reviewer will look at it within 24 hours.",
     }
+
+
+@content_router.delete("/clips/{clip_id}", response=DeleteClipOutput)
+@rate_limit("content_delete_clip", limit=30, window_seconds=60)
+def delete_my_clip(request: HttpRequest, clip_id: str):
+    """
+    Protected Owner-Only Endpoint: Removes one of the caller's own posts.
+
+    This is a SOFT delete. The post disappears immediately and completely from
+    every feed, profile, library, search result and saved collection, because
+    `Clip.objects` filters `deleted_at`. The row and its media are retained for
+    a grace period so the creator can undo a mistake, then `purge_deleted_clips`
+    destroys them permanently.
+
+    Deleting never blocks on moderation and never erases it. A clip removed
+    while under review keeps its ReviewTask, its reports and any resulting
+    Strike, so the review still concludes and its outcome still counts. The
+    creator does not get to delete their way out of a report.
+    """
+    user = require_authenticated_user(request)
+    clip_uuid = parse_uuid_or_none(clip_id)
+    if clip_uuid is None:
+        raise StructuredAPIError(
+            status_code=404, code="CLIP_NOT_FOUND", message="Post not found."
+        )
+
+    with transaction.atomic():
+        clip = (
+            Clip.all_objects.select_for_update()
+            .filter(id=clip_uuid, creator=user)
+            .first()
+        )
+        if clip is None:
+            raise StructuredAPIError(
+                status_code=404, code="CLIP_NOT_FOUND", message="Post not found."
+            )
+
+        if clip.deleted_at is None:
+            clip.deleted_at = timezone.now()
+            clip.save(update_fields=["deleted_at", "updated_at"])
+
+    purge_after = clip.deleted_at + timedelta(days=CLIP_DELETE_GRACE_DAYS)
+    logger.info(
+        "Clip %s soft-deleted by creator %s (purge after %s)",
+        clip.id,
+        user.id,
+        purge_after.isoformat(),
+    )
+    return DeleteClipOutput(
+        status="deleted",
+        clip_id=str(clip.id),
+        deleted_at_iso=clip.deleted_at.isoformat(),
+        restore_until_iso=purge_after.isoformat(),
+        message="Your post has been removed.",
+    )
+
+
+@content_router.post("/clips/{clip_id}/restore", response=DeleteClipOutput)
+@rate_limit("content_restore_clip", limit=30, window_seconds=60)
+def restore_my_clip(request: HttpRequest, clip_id: str):
+    """
+    Protected Owner-Only Endpoint: Undoes a delete inside the grace period.
+
+    Restores the clip exactly as it was, including its verification status, so
+    an approved post goes straight back to being live and one still in review
+    rejoins the queue where it left off.
+    """
+    user = require_authenticated_user(request)
+    clip_uuid = parse_uuid_or_none(clip_id)
+    if clip_uuid is None:
+        raise StructuredAPIError(
+            status_code=404, code="CLIP_NOT_FOUND", message="Post not found."
+        )
+
+    with transaction.atomic():
+        clip = (
+            Clip.all_objects.select_for_update()
+            .filter(id=clip_uuid, creator=user)
+            .first()
+        )
+        if clip is None:
+            raise StructuredAPIError(
+                status_code=404, code="CLIP_NOT_FOUND", message="Post not found."
+            )
+        if clip.deleted_at is None:
+            return DeleteClipOutput(
+                status="restored",
+                clip_id=str(clip.id),
+                message="This post is already back on your profile.",
+            )
+
+        deadline = clip.deleted_at + timedelta(days=CLIP_DELETE_GRACE_DAYS)
+        if timezone.now() > deadline:
+            raise StructuredAPIError(
+                status_code=410,
+                code="RESTORE_WINDOW_EXPIRED",
+                message=(
+                    f"This post was deleted more than {CLIP_DELETE_GRACE_DAYS} days "
+                    "ago and can no longer be restored."
+                ),
+            )
+
+        clip.deleted_at = None
+        clip.save(update_fields=["deleted_at", "updated_at"])
+
+    logger.info("Clip %s restored by creator %s", clip.id, user.id)
+    return DeleteClipOutput(
+        status="restored",
+        clip_id=str(clip.id),
+        message="Your post is back.",
+    )
 
 
 @content_router.get("/clips/{clip_id}/preview", response=ClipSharePreviewSchema)

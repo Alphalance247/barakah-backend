@@ -60,7 +60,7 @@ def verify_submission(clip_id: str) -> ModerationRun | None:
     t0 = time.monotonic()
 
     clip = (
-        Clip.objects.select_related("creator")
+        Clip.all_objects.select_related("creator")
         .filter(id=clip_id)
         .first()
     )
@@ -118,7 +118,7 @@ def verify_submission(clip_id: str) -> ModerationRun | None:
         if not is_image_post and uploads[0].duration_ms:
             max_seconds = int(getattr(settings, "BARAKAH_MAX_CLIP_DURATION_SECONDS", 180))
             measured_secs = max(1, min(max_seconds, int(round(uploads[0].duration_ms / 1000))))
-            Clip.objects.filter(id=clip.id).update(duration_seconds=measured_secs)
+            Clip.all_objects.filter(id=clip.id).update(duration_seconds=measured_secs)
             clip.duration_seconds = measured_secs
 
         stage_log["S1"] = {

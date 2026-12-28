@@ -73,6 +73,37 @@ class UploadedMedia(TimeStampedUUIDModel):
         return f"{self.media_type} ({self.status}) — {self.storage_key}"
 
 
+class ClipQuerySet(models.QuerySet):
+    def alive(self):
+        """Clips the creator has not deleted."""
+        return self.filter(deleted_at__isnull=True)
+
+    def deleted(self):
+        return self.filter(deleted_at__isnull=False)
+
+
+class AliveClipManager(models.Manager):
+    """
+    Default manager. Excludes creator-deleted clips.
+
+    This is the default on purpose. Clips are read in ~70 places across the feed,
+    library, profile, search and interaction endpoints; relying on each of those
+    to remember a filter would mean one oversight leaks content a user asked us
+    to remove. Making the safe behaviour automatic inverts that: code that needs
+    deleted clips has to say so explicitly, via `Clip.all_objects`.
+    """
+
+    def get_queryset(self):
+        return ClipQuerySet(self.model, using=self._db).filter(deleted_at__isnull=True)
+
+
+class AllClipsManager(models.Manager):
+    """Every clip, deleted ones included. For moderation, admin and purge jobs."""
+
+    def get_queryset(self):
+        return ClipQuerySet(self.model, using=self._db)
+
+
 class Clip(TimeStampedUUIDModel):
     """
     A short vertical Reel (<= 180s), Photo Post, or Lecture URL submitted to Barakah.
@@ -213,8 +244,23 @@ class Clip(TimeStampedUUIDModel):
     saves_count = models.PositiveIntegerField(default=0)
     reshares_count = models.PositiveIntegerField(default=0)
 
+    # Creator-initiated soft delete. Deliberately separate from
+    # `verification_status`: a clip the uploader removed may still be mid-review,
+    # and the review has to be able to conclude. Keeping the two orthogonal means
+    # deleting never erases a moderation outcome.
+    deleted_at = models.DateTimeField(null=True, blank=True, db_index=True)
+
+    # `objects` hides deleted clips so no feed, profile, library or search can
+    # serve one by accident. Moderation, the admin and the purge job use
+    # `all_objects`, which sees everything.
+    objects = AliveClipManager()
+    all_objects = AllClipsManager()
+
     class Meta:
         ordering = ["-created_at"]
+        # FK traversal (e.g. saved_clip.clip) must resolve even for a deleted
+        # clip, so the base manager stays unfiltered.
+        base_manager_name = "all_objects"
         verbose_name = "Library Clip & Submission"
         verbose_name_plural = "Library Catalog (Popular & Short Clips)"
         indexes = [
@@ -289,7 +335,9 @@ class Clip(TimeStampedUUIDModel):
             except Exception:
                 pass
         if sync_fields:
-            Clip.objects.filter(pk=self.pk).update(
+            # all_objects: a clip syncing its own derived URLs must still find
+            # itself after the creator has deleted it.
+            Clip.all_objects.filter(pk=self.pk).update(
                 **{field: getattr(self, field) for field in sync_fields}
             )
 
