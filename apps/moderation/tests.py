@@ -513,3 +513,35 @@ class ModerationEndToEndTests(TestCase):
         self.assertLessEqual(norm.height or 0, 1920)
         self.assertEqual(norm.width, 1920)
         self.assertEqual(norm.height, 1280)
+
+    def test_v2_prompt_calibration_and_s4_text_filters(self):
+        from django.conf import settings
+        from apps.moderation.ai.client import _load_system_prompt
+        from apps.moderation.tasks import _check_text_s4
+
+        self.assertEqual(settings.MODERATION_PROMPT_VERSION, "v2")
+        prompt_text = _load_system_prompt("v2").lower()
+        self.assertIn("vocal humming", prompt_text)
+        self.assertIn("ambient sound", prompt_text)
+        self.assertIn("sadaqah jariyah", prompt_text)
+        self.assertIn("watermarks", prompt_text)
+
+        # Legitimate Islamic captions with verse refs, dates, @handles, and dawah CTAs pass S4
+        self.assertEqual(
+            _check_text_s4(
+                "Surah Al-Baqarah (2:255-257) reminder from 2026-12-28. Follow @barakah for daily Quran reflections & share for Sadaqah Jariyah!",
+                "Ayat al-Kursi Reflection",
+                ["Quran & Tafsir"],
+            ),
+            (None, None),
+        )
+
+        # Explicit commercial spam URLs & phone numbers are still caught by S4
+        self.assertEqual(
+            _check_text_s4("Buy now at https://spam-store.example.com", "Promo", ["General"]),
+            ("SPAM", "CAPTION"),
+        )
+        self.assertEqual(
+            _check_text_s4("Call +234 801 234 5678 to order today", "Offer", ["General"]),
+            ("SPAM", "CAPTION"),
+        )

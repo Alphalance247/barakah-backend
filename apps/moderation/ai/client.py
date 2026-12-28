@@ -37,7 +37,7 @@ class AiResult:
     verdict: AiVerdict | None
     blocked: bool = False
     model: str = ""
-    prompt_version: str = "v1"
+    prompt_version: str = "v2"
     tokens_prompt: int = 0
     tokens_cached: int = 0
     tokens_output: int = 0
@@ -47,7 +47,7 @@ class AiResult:
     error: str = ""
 
 
-def _load_system_prompt(version: str = "v1") -> str:
+def _load_system_prompt(version: str = "v2") -> str:
     prompt_path = PROMPT_DIR / f"{version}.txt"
     return prompt_path.read_text(encoding="utf-8").strip()
 
@@ -99,7 +99,7 @@ def _run_gemini_request(
     *,
     escalate: bool = False,
 ) -> AiResult:
-    prompt_version = getattr(settings, "MODERATION_PROMPT_VERSION", "v1")
+    prompt_version = getattr(settings, "MODERATION_PROMPT_VERSION", "v2")
     model_name = (
         getattr(settings, "GEMINI_MODEL_ESCALATION", "gemini-3.5-flash")
         if escalate

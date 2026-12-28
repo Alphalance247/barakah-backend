@@ -7,7 +7,7 @@ from django.utils import timezone
 
 REASON_HEADLINES: dict[str, str] = {
     "NOT_ISLAMIC": "This doesn't appear to be Islamic content. Barakah only hosts Islamic reminders, lectures and related material.",
-    "MUSIC": "This clip appears to contain musical instruments, which our guidelines don't allow.",
+    "MUSIC": "This clip appears to contain a song or prominent musical instruments, which our guidelines don't allow.",
     "IMMODEST": "This content doesn't meet our modesty guidelines.",
     "PROFANITY": "This content contains language that isn't allowed on Barakah.",
     "NUDITY": "This content shows nudity or sexual content, which isn't allowed on Barakah.",
@@ -17,17 +17,17 @@ REASON_HEADLINES: dict[str, str] = {
     "EXTREMISM": "This content promotes violence or extremism.",
     "TAKFIR": "This content declares Muslims to be disbelievers or insults other Muslims' scholars or groups.",
     "HARAM_PROMO": "This content promotes something forbidden in Islam, such as alcohol, gambling or interest-based finance.",
-    "SPAM": "This looks like promotional or spam content.",
+    "SPAM": "This looks like a commercial advertisement or spam.",
     "DUPLICATE_REJECTED": "This content was previously reviewed and isn't allowed on Barakah.",
     "TECHNICAL": "We couldn't process this file. Please check the format and try again.",
 }
 
 REASON_FIX_TEXT: dict[str, str] = {
     "NOT_ISLAMIC": "Make sure the main topic is Islamic: a reminder, lecture, recitation or Islamic aspect of daily life. You can add context in the caption.",
-    "MUSIC": "Remove the background music or instruments. Vocals-only nasheeds are fine.",
+    "MUSIC": "Remove the song or prominent background instruments. Vocals-only nasheeds, gentle humming, and natural ambient sounds are welcome.",
     "IMMODEST": "Use footage or images where everyone is dressed according to our modesty guidelines, or crop or blur the part that doesn't.",
     "PROFANITY": "Remove the language from the audio, on-screen text or caption.",
-    "SPAM": "Remove links, phone numbers and promotions. Barakah is for beneficial content, not advertising.",
+    "SPAM": "Remove commercial ads, external sales links, or phone numbers. Normal Islamic creator handles and reminders to share are fine.",
     "HARAM_PROMO": "Remove the promotion of the forbidden product or service.",
     "NUDITY": "Content like this can't be posted on Barakah. Please read our community guidelines before uploading again.",
     "GORE": "Content like this can't be posted on Barakah. Please read our community guidelines before uploading again.",
@@ -41,8 +41,8 @@ REASON_FIX_TEXT: dict[str, str] = {
 
 PRESET_REVIEWER_NOTES: dict[str, list[str]] = {
     "MUSIC": [
-        "Background musical instruments are audible in this clip.",
-        "The nasheed includes musical instrumentation.",
+        "A song or prominent musical instruments are audible in this clip.",
+        "The background track includes prominent instrumental music.",
     ],
     "IMMODEST": [
         "Clothing shown in the footage does not meet our modesty guidelines.",
@@ -55,7 +55,7 @@ PRESET_REVIEWER_NOTES: dict[str, list[str]] = {
         "Inappropriate language appears in the caption or audio.",
     ],
     "SPAM": [
-        "Promotional links, phone numbers, or commercial advertising were detected.",
+        "Commercial advertising, scam copy, or unsolicited sales links/phone numbers were detected.",
     ],
 }
 

@@ -30,12 +30,19 @@ from apps.moderation.services import (
 
 logger = logging.getLogger(__name__)
 
-URL_SPAM_RE = re.compile(r"(https?://|www\.|t\.me/|wa\.me/|bit\.ly/)", re.IGNORECASE)
-PHONE_SPAM_RE = re.compile(r"(?:\+?\d[\d\s\-()]{8,}\d)")
+URL_SPAM_RE = re.compile(
+    r"(?:https?://|www\.|bit\.ly/|tinyurl\.com/|wa\.me/|t\.me/)",
+    re.IGNORECASE,
+)
+# Matches actual phone/WhatsApp contact numbers (e.g. +234 801 234 5678, 0801-234-5678, (555) 123-4567)
+# without false-triggering on dates (2026-12-28) or Quran verse ranges (2:255-257).
+PHONE_SPAM_RE = re.compile(
+    r"(?:(?:\+\d{1,3}[\s\-()]?)(?:\d[\s\-()]?){8,13}\d|\b0\d{2,3}[\s\-]?\d{3,4}[\s\-]?\d{3,4}\b|\(\d{3}\)[\s\-]?\d{3}[\s\-]?\d{4})"
+)
 
 
 def _check_text_s4(caption: str, title: str, topics: list[str]) -> tuple[str | None, str | None]:
-    """S4 deterministic text check: profanity & spam links/phone numbers."""
+    """S4 deterministic text check: profanity & explicit spam links/commercial phone numbers."""
     combined = " ".join([title or "", caption or "", " ".join(topics or [])])
     if contains_profanity(combined):
         return "PROFANITY", "CAPTION"
