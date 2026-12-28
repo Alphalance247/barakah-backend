@@ -46,13 +46,21 @@ from apps.moderation.schemas import (
 )
 from apps.moderation.services import (
     get_media_preview_url,
+    purge_quarantined_media,
     save_to_quarantine,
     send_to_review,
 )
 from apps.moderation.tasks import enqueue_verification
-from apps.moderation.trust import count_uploads_last_24h, get_daily_upload_limit
+from apps.moderation.trust import (
+    count_posts_last_24h,
+    count_uploads_last_24h,
+    get_daily_post_limit,
+    get_daily_upload_limit,
+)
 from .models import Clip, ClipMediaAsset, ClipUploadAttachment, UploadedMedia
 from .schemas import (
+    DiscardUploadsInput,
+    DiscardUploadsOutput,
     SubmitClipInput,
     SubmitClipOutput,
     LibraryResponseSchema,
@@ -66,6 +74,10 @@ from .schemas import (
 
 content_router = Router()
 library_router = Router()
+
+# Upper bound on ids accepted by /discard-uploads. Matches the schema's cap and
+# keeps a hostile caller from sending an unbounded id list.
+MAX_DISCARD_UPLOAD_IDS = 20
 
 
 def _format_duration_mmss(seconds: int) -> str:
@@ -159,6 +171,9 @@ def upload_clip_media(request: HttpRequest, file: UploadedFile = File(...)):
             code="UPLOADS_SUSPENDED",
             message="Uploading is currently paused for your account due to active community guideline strikes.",
         )
+    # NOTE: this is the abuse ceiling in FILES, not the posting rule. The rule a
+    # person experiences ("how many posts a day") is enforced in `/submit`,
+    # counted in posts, so that a 10-image carousel costs one post and not ten.
     if count_uploads_last_24h(user) >= daily_limit:
         raise StructuredAPIError(
             status_code=429,
@@ -205,6 +220,44 @@ def upload_clip_media(request: HttpRequest, file: UploadedFile = File(...)):
     }
 
 
+@content_router.post("/discard-uploads", response=DiscardUploadsOutput)
+@rate_limit("content_discard_uploads", limit=30, window_seconds=60)
+def discard_uploads(request: HttpRequest, payload: DiscardUploadsInput):
+    """
+    Protected Endpoint: Releases caller-owned quarantined files that will never
+    be submitted.
+
+    A multi-image carousel uploads one file at a time. If any file fails, the
+    ones already accepted used to be stranded in quarantine as `UPLOADED` rows
+    that still counted against the uploader's daily file ceiling for 24 hours,
+    so every retry made the next attempt more likely to fail. The client calls
+    this to hand those files back.
+
+    Only ever touches rows the caller owns that are still `UPLOADED` — media
+    already attached to a submission or published is never affected, so this
+    cannot be used to delete content out from under moderation.
+    """
+    user = require_authenticated_user(request)
+
+    parsed_ids: list[uuid.UUID] = []
+    for raw_id in payload.upload_ids[:MAX_DISCARD_UPLOAD_IDS]:
+        uid = parse_uuid_or_none(raw_id)
+        if uid is not None and uid not in parsed_ids:
+            parsed_ids.append(uid)
+    if not parsed_ids:
+        return DiscardUploadsOutput(discarded=0)
+
+    uploads = list(
+        UploadedMedia.objects.filter(
+            id__in=parsed_ids,
+            owner=user,
+            status=UploadedMedia.Status.UPLOADED,
+        )
+    )
+    discarded = purge_quarantined_media(uploads, reason="client discarded upload batch")
+    return DiscardUploadsOutput(discarded=discarded)
+
+
 @content_router.post("/submit", response=SubmitClipOutput)
 @rate_limit("content_submit", limit=15, window_seconds=60)
 def submit_clip_for_verification(request: HttpRequest, payload: SubmitClipInput):
@@ -224,6 +277,25 @@ def submit_clip_for_verification(request: HttpRequest, payload: SubmitClipInput)
             status_code=403,
             code="UPLOADS_SUSPENDED",
             message="Uploading is currently paused for your account.",
+        )
+
+    # The posting rule, counted in posts. A carousel costs one slot no matter
+    # how many images it carries.
+    post_limit = get_daily_post_limit(user)
+    if post_limit <= 0:
+        raise StructuredAPIError(
+            status_code=403,
+            code="UPLOADS_SUSPENDED",
+            message="Uploading is currently paused for your account.",
+        )
+    if count_posts_last_24h(user) >= post_limit:
+        raise StructuredAPIError(
+            status_code=429,
+            code="DAILY_POST_LIMIT_REACHED",
+            message=(
+                f"You've shared {post_limit} posts in the last 24 hours. "
+                "Please come back tomorrow, in sha Allah."
+            ),
         )
 
     clean_caption = payload.caption.strip()

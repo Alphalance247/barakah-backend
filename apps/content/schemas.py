@@ -26,6 +26,16 @@ class SubmitClipOutput(Schema):
     message: str
 
 
+class DiscardUploadsInput(Schema):
+    """Upload ids the client is handing back after a failed multi-file upload."""
+
+    upload_ids: list[str] = Field(..., min_length=1, max_length=20)
+
+
+class DiscardUploadsOutput(Schema):
+    discarded: int
+
+
 class LibraryPopularClipSchema(Schema):
     id: str
     filter_key: str
