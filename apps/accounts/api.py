@@ -528,7 +528,8 @@ def verify_email_code(request, response: HttpResponse, payload: VerifyEmailCodeI
     token = create_access_token(user)
     _set_auth_cookie(response, token)
 
-    next_step = "/feed" if _has_completed_onboarding(user) else "/onboarding"
+    # Route directly into the feed; topic personalization is shown later as an in-feed pop-up once the user scrolls.
+    next_step = "/feed"
     return {
         "status": "verified",
         "is_email_verified": True,
@@ -605,8 +606,6 @@ def login(request, response: HttpResponse, payload: LoginInput):
                 purpose=EmailVerificationCode.Purpose.SIGNUP_VERIFY,
             )
         next_step = f"/verify-email?email={user.email}"
-    elif not _has_completed_onboarding(user):
-        next_step = "/onboarding"
     else:
         next_step = "/feed"
 
@@ -822,7 +821,8 @@ def google_oauth_login(request, response: HttpResponse, payload: GoogleAuthInput
     token = create_access_token(user)
     _set_auth_cookie(response, token)
 
-    next_step = "/feed" if _has_completed_onboarding(user) else "/onboarding"
+    # Land straight in the feed; topic preferences are gathered via a delayed in-feed sheet after scrolling.
+    next_step = "/feed"
     return AuthSuccessOutput(
         status="created" if created else "authenticated",
         next_step=next_step,

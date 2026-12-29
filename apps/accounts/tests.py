@@ -653,10 +653,12 @@ class BrevoEmailDeliveryTests(TestCase):
             HTTP_HOST="localhost",
         )
         self.assertEqual(r_verify.status_code, 200)
-        self.assertEqual(r_verify.json()["next_step"], "/onboarding")
+        self.assertEqual(r_verify.json()["next_step"], "/feed")
+        self.assertFalse(r_verify.json()["user"]["onboarding_completed"])
         self.assertIn("barakah_http_token", r_verify.cookies)
 
-        # 2. If user skips onboarding, logging out and logging back in prompts /onboarding again
+        # 2. Before picking topics in the in-feed prompt, logging back in still goes directly to /feed
+        # while keeping onboarding_completed=False so the in-feed topic sheet can prompt later
         fresh_client.post("/api/v1/auth/logout", HTTP_HOST="localhost")
         r_login_skipped = fresh_client.post(
             "/api/v1/auth/login",
@@ -665,7 +667,7 @@ class BrevoEmailDeliveryTests(TestCase):
             HTTP_HOST="localhost",
         )
         self.assertEqual(r_login_skipped.status_code, 200)
-        self.assertEqual(r_login_skipped.json()["next_step"], "/onboarding")
+        self.assertEqual(r_login_skipped.json()["next_step"], "/feed")
         self.assertFalse(r_login_skipped.json()["user"]["onboarding_completed"])
 
         # 3. Once user selects >= 3 topics, onboarding_completed persists and future logins go to /feed
@@ -726,7 +728,8 @@ class BrevoEmailDeliveryTests(TestCase):
             self.assertEqual(bad_redir.status_code, 400)
             self.assertEqual(bad_redir.json()["code"], "INVALID_REDIRECT_URI")
 
-            # 3. Brand-new Google user is auto-verified and routed to /onboarding
+            # 3. Brand-new Google user is auto-verified and routed straight to /feed
+            # (with onboarding_completed=False so the delayed in-feed topic pop-up appears later)
             with patch(
                 "apps.accounts.api._exchange_and_verify_google_code",
                 return_value={
@@ -752,7 +755,7 @@ class BrevoEmailDeliveryTests(TestCase):
             self.assertEqual(r_new.status_code, 200)
             d_new = r_new.json()
             self.assertEqual(d_new["status"], "created")
-            self.assertEqual(d_new["next_step"], "/onboarding")
+            self.assertEqual(d_new["next_step"], "/feed")
             self.assertTrue(d_new["user"]["is_email_verified"])
             self.assertFalse(d_new["user"]["onboarding_completed"])
             self.assertIn("barakah_http_token", r_new.cookies)
