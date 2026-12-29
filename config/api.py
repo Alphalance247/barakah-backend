@@ -13,6 +13,7 @@ from apps.content.api import content_router, library_router
 from apps.feed.api import feed_router
 from apps.interactions.api import interactions_router, saved_router
 from apps.moderation.api import moderation_router
+from apps.notifications.api import notifications_router
 
 api = NinjaAPI(
     title="Barakah Sanctuary API",
@@ -131,3 +132,4 @@ api.add_router("/library/", library_router, tags=["Topic Library & Discovery"])
 api.add_router("/interactions/", interactions_router, tags=["Likes, Comments & Moderation"])
 api.add_router("/saved/", saved_router, tags=["Saved Collections & Fajr Reminders"])
 api.add_router("/moderation/", moderation_router, tags=["Automated Content Verification & Review Queue"])
+api.add_router("/notifications/", notifications_router, tags=["Web Push Notifications"])

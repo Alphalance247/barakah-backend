@@ -34,6 +34,10 @@ from apps.moderation.models import (
     Strike,
 )
 from apps.moderation.trust import refresh_user_trust_level, should_sample_spot_check
+from apps.notifications.services import (
+    notify_clip_needs_attention,
+    notify_clip_published,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -478,6 +482,12 @@ def publish(clip: Clip, *, by: str = "pipeline") -> Clip:
                 )
             )
 
+        if not was_already_approved:
+            published_clip = locked
+            transaction.on_commit(
+                lambda c=published_clip: notify_clip_published(c)
+            )
+
     logger.info("Clip %s published (by=%s)", clip.id, by)
     return locked
 
@@ -545,6 +555,12 @@ def propose_rejection(
                 if is_duplicate_confirmed
                 else ""
             ),
+        )
+        flagged_clip = locked
+        transaction.on_commit(
+            lambda c=flagged_clip: notify_clip_needs_attention(
+                c, is_final_rejection=False
+            )
         )
     logger.info("Clip %s moved to AUTO_REJECTED (code=%s, task=%s)", clip.id, code, task.id)
     return task
@@ -730,6 +746,13 @@ def _finalize_human_rejection(
             ClipReport.objects.filter(
                 clip=locked, status=ClipReport.Status.OPEN
             ).update(status=ClipReport.Status.UPHELD)
+
+        rejected_clip = locked
+        transaction.on_commit(
+            lambda c=rejected_clip: notify_clip_needs_attention(
+                c, is_final_rejection=True
+            )
+        )
 
     logger.info(
         "Clip %s finalized as %s by reviewer %s (code=%s, strike=%s)",

@@ -30,3 +30,6 @@ google-genai>=1.0.0
 # ASGI & Native WebSocket Server (/ws/interactions/)
 uvicorn>=0.32.0
 websockets>=13.0
+
+# Web Push Notifications (VAPID)
+pywebpush>=2.0.0

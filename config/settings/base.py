@@ -40,6 +40,7 @@ LOCAL_APPS = [
     "apps.feed",
     "apps.interactions",
     "apps.moderation",
+    "apps.notifications",
 ]
 
 INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
@@ -118,6 +119,11 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 # Cache Configuration (Shared Redis when REDIS_URL is configured; LocMemCache for local dev only)
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
+
+# Web Push Notifications (VAPID keys — generate via `python manage.py generate_vapid_keys`)
+VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "").strip()
+VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "").strip()
+VAPID_SUBJECT = os.getenv("VAPID_SUBJECT", "mailto:support@barakah.app").strip()
 if REDIS_URL:
     CACHES = {
         "default": {

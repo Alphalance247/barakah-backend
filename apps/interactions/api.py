@@ -29,6 +29,7 @@ from apps.moderation.models import ClipReport, ReviewTask
 from apps.moderation.schemas import ClipReportInput
 from apps.moderation.services import hide as hide_clip, send_to_review
 from apps.moderation.trust import compute_report_weight
+from apps.notifications.services import notify_comment_activity
 from .models import (
     ClipLike,
     ClipReshare,
@@ -636,6 +637,10 @@ def create_clip_comment(request: HttpRequest, clip_id: str, payload: CreateComme
             "comment": public_broadcast_comment,
         },
     )
+    try:
+        notify_comment_activity(comment_obj)
+    except Exception:
+        pass
     return output
 
 
