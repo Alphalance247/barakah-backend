@@ -6,19 +6,19 @@ Never exposes raw AI wording, internal model names, thresholds, or scores to upl
 from django.utils import timezone
 
 REASON_HEADLINES: dict[str, str] = {
-    "NOT_ISLAMIC": "This doesn't appear to be strictly Islamic content. Barakah only hosts beneficial Islamic reminders, lectures, and Islamic graphics.",
+    "NOT_ISLAMIC": "This doesn't appear to be strictly Islamic content. Verinoor only hosts beneficial Islamic reminders, lectures, and Islamic graphics.",
     "MUSIC": "This clip contains a song or musical instruments, which our guidelines don't allow.",
     "IMMODEST": "This content doesn't meet our modesty guidelines.",
-    "PROFANITY": "This content contains language that isn't allowed on Barakah.",
-    "NUDITY": "This content shows nudity or sexual content, which isn't allowed on Barakah.",
-    "GORE": "This content shows graphic violence or injury, which isn't allowed on Barakah.",
+    "PROFANITY": "This content contains language that isn't allowed on Verinoor.",
+    "NUDITY": "This content shows nudity or sexual content, which isn't allowed on Verinoor.",
+    "GORE": "This content shows graphic violence or injury, which isn't allowed on Verinoor.",
     "HATE": "This content demeans people for their race, ethnicity or nationality.",
     "MOCKERY": "This content mocks or disrespects Allah, the Prophets, the Quran or Islamic rites.",
     "EXTREMISM": "This content promotes violence or extremism.",
     "TAKFIR": "This content declares Muslims to be disbelievers or insults other Muslims' scholars or groups.",
     "HARAM_PROMO": "This content promotes something forbidden in Islam, such as alcohol, gambling or interest-based finance.",
     "SPAM": "This looks like a commercial advertisement or spam.",
-    "DUPLICATE_REJECTED": "This content was previously reviewed and isn't allowed on Barakah.",
+    "DUPLICATE_REJECTED": "This content was previously reviewed and isn't allowed on Verinoor.",
     "TECHNICAL": "We couldn't process this file. Please check the format and try again.",
 }
 
@@ -29,12 +29,12 @@ REASON_FIX_TEXT: dict[str, str] = {
     "PROFANITY": "Remove the language from the audio, on-screen text or caption.",
     "SPAM": "Remove commercial ads, external sales links, or phone numbers. Normal Islamic creator handles and reminders to share are fine.",
     "HARAM_PROMO": "Remove the promotion of the forbidden product or service.",
-    "NUDITY": "Content like this can't be posted on Barakah. Please read our community guidelines before uploading again.",
-    "GORE": "Content like this can't be posted on Barakah. Please read our community guidelines before uploading again.",
-    "HATE": "Content like this can't be posted on Barakah. Please read our community guidelines before uploading again.",
-    "MOCKERY": "Content like this can't be posted on Barakah. Please read our community guidelines before uploading again.",
-    "EXTREMISM": "Content like this can't be posted on Barakah. Please read our community guidelines before uploading again.",
-    "TAKFIR": "Content like this can't be posted on Barakah. Please read our community guidelines before uploading again.",
+    "NUDITY": "Content like this can't be posted on Verinoor. Please read our community guidelines before uploading again.",
+    "GORE": "Content like this can't be posted on Verinoor. Please read our community guidelines before uploading again.",
+    "HATE": "Content like this can't be posted on Verinoor. Please read our community guidelines before uploading again.",
+    "MOCKERY": "Content like this can't be posted on Verinoor. Please read our community guidelines before uploading again.",
+    "EXTREMISM": "Content like this can't be posted on Verinoor. Please read our community guidelines before uploading again.",
+    "TAKFIR": "Content like this can't be posted on Verinoor. Please read our community guidelines before uploading again.",
     "DUPLICATE_REJECTED": "This exact file was already reviewed and isn't allowed. Uploading it again won't change the decision.",
     "TECHNICAL": "Please re-export or choose a supported MP4/MOV/WebM video or JPEG/PNG/WebP image and try again.",
 }

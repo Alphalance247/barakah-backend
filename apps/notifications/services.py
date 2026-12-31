@@ -26,7 +26,7 @@ from .models import PushSubscription
 logger = logging.getLogger(__name__)
 
 MAX_CONSECUTIVE_FAILURES = 5
-DEFAULT_ICON = "/icons/icon-192.png?v=3"
+DEFAULT_ICON = "/icons/icon-192.png?v=4"
 
 
 def is_push_configured() -> bool:
@@ -83,7 +83,7 @@ def send_push_to_user_ids(
 
     vapid_private_key = (getattr(settings, "VAPID_PRIVATE_KEY", "") or "").strip()
     vapid_subject = (
-        getattr(settings, "VAPID_SUBJECT", "") or "mailto:support@barakah.app"
+        getattr(settings, "VAPID_SUBJECT", "") or "mailto:support@verinoor.com"
     ).strip()
 
     payload_str = json.dumps(
@@ -207,7 +207,7 @@ def notify_clip_published(clip) -> None:
     enqueue_push_to_users(
         [clip.creator_id],
         title="Your reflection is live",
-        body=f"“{clip_title}” has been verified and published on Barakah.",
+        body=f"“{clip_title}” has been verified and published on Verinoor.",
         url=clip_url,
         tag=f"clip-live-{clip.id}",
     )

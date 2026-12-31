@@ -175,7 +175,7 @@ BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()
 EMAIL_API_TIMEOUT = int(os.getenv("EMAIL_API_TIMEOUT", "15"))
 DEFAULT_FROM_EMAIL = os.getenv(
     "DEFAULT_FROM_EMAIL",
-    "Barakah Sanctuary <noreply@barakah.app>",
+    "Verinoor <noreply@verinoor.com>",
 )
 
 # Structured Logging (stdout/stderr ready for container & cloud log aggregators)
@@ -258,7 +258,7 @@ GOOGLE_OAUTH_ALLOWED_ORIGINS = [
     origin.strip().rstrip("/")
     for origin in os.getenv(
         "GOOGLE_OAUTH_ALLOWED_ORIGINS",
-        "http://localhost:3000,http://127.0.0.1:3000,https://barakah-i.vercel.app",
+        "http://localhost:3000,http://127.0.0.1:3000,https://verinoor.com,https://www.verinoor.com,https://barakah-i.vercel.app",
     ).split(",")
     if origin.strip()
 ]

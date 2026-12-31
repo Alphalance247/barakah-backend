@@ -238,23 +238,23 @@ def _issue_verification_code(
 
     is_signup = purpose == EmailVerificationCode.Purpose.SIGNUP_VERIFY
     subject = (
-        "Verify your Barakah Sanctuary email"
+        "Verify your Verinoor email"
         if is_signup
-        else "Your Barakah Sanctuary password reset code"
+        else "Your Verinoor password reset code"
     )
     heading = "Verify your email" if is_signup else "Reset your password"
     intro_line = (
-        "Use the 6-digit verification code below to complete your Barakah Sanctuary signup."
+        "Use the 6-digit verification code below to complete your Verinoor signup."
         if is_signup
-        else "Use the 6-digit code below to reset your Barakah Sanctuary password."
+        else "Use the 6-digit code below to reset your Verinoor password."
     )
     body = (
         f"Assalamu Alaikum {user.full_name},\n\n"
         f"{intro_line}\n\n"
-        f"Your 6-digit Barakah code is: {code}\n\n"
+        f"Your 6-digit Verinoor code is: {code}\n\n"
         f"This code is valid for 30 minutes. If you didn't request this, you can safely ignore this email.\n"
         f"May Allah bless your time with knowledge and peace.\n"
-        f"— Barakah Sanctuary"
+        f"— Verinoor"
     )
     safe_name = html_escape(user.full_name or "Friend")
     html_body = (
@@ -264,7 +264,7 @@ def _issue_verification_code(
         "<div style=\"max-width:480px;margin:0 auto;background:#FFFFFF;border-radius:16px;"
         "border:1px solid #E3EFE9;padding:32px 28px;\">"
         "<div style=\"font-size:13px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;"
-        "color:#0F5C4D;margin-bottom:8px;\">Barakah Sanctuary</div>"
+        "color:#0F5C4D;margin-bottom:8px;\">Verinoor</div>"
         f"<h1 style=\"margin:0 0 12px 0;font-size:22px;line-height:1.3;color:#1B2A26;\">{heading}</h1>"
         f"<p style=\"margin:0 0 16px 0;font-size:16px;line-height:1.6;color:#1B2A26;\">Assalamu Alaikum {safe_name},</p>"
         f"<p style=\"margin:0 0 24px 0;font-size:15px;line-height:1.6;color:#5E6B66;\">{intro_line}</p>"
@@ -277,7 +277,7 @@ def _issue_verification_code(
         "</p>"
         "<p style=\"margin:20px 0 0 0;font-size:14px;color:#5E6B66;\">"
         "May Allah bless your time with knowledge and peace.<br/>"
-        "<strong style=\"color:#0F5C4D;\">&mdash; Barakah Sanctuary</strong>"
+        "<strong style=\"color:#0F5C4D;\">&mdash; Verinoor</strong>"
         "</p>"
         "</div></body></html>"
     )
@@ -770,7 +770,7 @@ def google_oauth_login(request, response: HttpResponse, payload: GoogleAuthInput
         raise StructuredAPIError(
             status_code=400,
             code="GOOGLE_EMAIL_UNVERIFIED",
-            message="Your Google account must have a verified email address to sign in to Barakah.",
+            message="Your Google account must have a verified email address to sign in to Verinoor.",
         )
 
     user = User.objects.filter(google_sub=google_sub).first()
@@ -800,7 +800,7 @@ def google_oauth_login(request, response: HttpResponse, payload: GoogleAuthInput
     else:
         display_name = google_name or normalized_email.split("@")[0].replace(".", " ").title()
         if len(display_name) < 2:
-            display_name = "Barakah Member"
+            display_name = "Verinoor Member"
         username = _generate_unique_username(normalized_email, display_name)
         user = User(
             username=username,
@@ -1233,7 +1233,7 @@ def _serialize_user_profile(
         bio=user.bio
         or "Sharing intentional Tadabbur reflections, Qur'an insights, and Fajr reminders for daily peace.",
         specialty=user.specialty or "Tadabbur",
-        institution=user.institution or "Barakah Sanctuary",
+        institution=user.institution or "Verinoor Sanctuary",
         is_email_verified=user.is_email_verified,
         is_verified_creator=user.is_verified_creator,
         role=user.role,
@@ -1643,7 +1643,7 @@ def delete_my_account(
     )
     return {
         "status": "deleted",
-        "message": "Your Barakah account and personal data have been permanently removed.",
+        "message": "Your Verinoor account and personal data have been permanently removed.",
     }
 
 

@@ -154,7 +154,7 @@ def send_test_push(request: HttpRequest):
 
     sent = send_push_to_user_ids(
         [user.id],
-        title="Barakah notifications active",
+        title="Verinoor notifications active",
         body="You'll receive calm updates when your reflections go live or followed creators post.",
         url="/profile",
         tag="barakah-test",
