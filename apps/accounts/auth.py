@@ -186,7 +186,7 @@ def require_authenticated_user(
         raise StructuredAPIError(
             status_code=401,
             code="AUTH_REQUIRED",
-            message="Authentication required. Please log in to your Verinoor account to perform this action.",
+            message="Sign in to continue.",
         )
     if not allow_unverified and not user.is_email_verified:
         raise StructuredAPIError(
