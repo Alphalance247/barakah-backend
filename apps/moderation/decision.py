@@ -140,6 +140,8 @@ def decide(
 
     # Rule 3: Policy violations >= 2 with high confidence (cf == 2) -> REJECT
     for field_name, code in POLICY_FIELDS:
+        if field_name == "mus":
+            continue  # Never proposes a rejection on its own; see Rule 4b
         if getattr(verdict, field_name) >= 2:
             if verdict.cf == 2:
                 part, media_idx, at_ms = _resolve_location(verdict, code, prior)
@@ -166,6 +168,11 @@ def decide(
                 at_ms=at_ms,
             )
         return Decision(outcome="UNCERTAIN")
+
+    # Rule 4b: Music >= 2 -> HUMAN_REVIEW, at any confidence. The model can mistake background
+    # humming or ambience under beneficial speech for music, so a person decides.
+    if verdict.mus >= 2:
+        return Decision(outcome="HUMAN_REVIEW", reason_code="MUSIC")
 
     # Rule 5: Any borderline score (== 1), unclear Islamic relevance (rel == 1), or low confidence (cf == 0)
     if verdict.rel == 1 or verdict.cf == 0:

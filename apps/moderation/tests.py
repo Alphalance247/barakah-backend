@@ -92,20 +92,33 @@ class DecisionEngineTests(TestCase):
         self.assertTrue(d.strike_recommended)
 
     def test_policy_violation_medium_confidence_routes_to_uncertain(self):
-        d = decide(_clean_verdict(mus=3, cf=1), PriorStageResults(), "TRUSTED")
+        d = decide(_clean_verdict(hat=3, cf=1), PriorStageResults(), "TRUSTED")
         self.assertEqual(d.outcome, "UNCERTAIN")
 
     def test_policy_violation_high_confidence_proposes_reject_without_strike(self):
         d = decide(
-            _clean_verdict(mus=3, cf=2, src="a", fi=1),
+            _clean_verdict(hat=3, cf=2, src="a", fi=1),
             PriorStageResults(frame_timestamps_ms=[0, 42000, 84000]),
             "TRUSTED",
         )
         self.assertEqual(d.outcome, "REJECT")
-        self.assertEqual(d.reason_code, "MUSIC")
+        self.assertEqual(d.reason_code, "HATE")
         self.assertEqual(d.part, "AUDIO")
         self.assertEqual(d.at_ms, 42000)
         self.assertFalse(d.strike_recommended)
+
+    def test_music_routes_to_human_review_and_never_proposes_reject(self):
+        for level in (2, 3):
+            for cf in (0, 1, 2):
+                d = decide(_clean_verdict(mus=level, cf=cf), PriorStageResults(), "TRUSTED")
+                self.assertEqual((d.outcome, d.reason_code), ("HUMAN_REVIEW", "MUSIC"))
+
+    def test_music_does_not_mask_other_violations(self):
+        d = decide(_clean_verdict(mus=3, spm=3, cf=2), PriorStageResults(), "TRUSTED")
+        self.assertEqual((d.outcome, d.reason_code), ("REJECT", "SPAM"))
+
+        d = decide(_clean_verdict(mus=3, rel=0, cf=2), PriorStageResults(), "TRUSTED")
+        self.assertEqual((d.outcome, d.reason_code), ("REJECT", "NOT_ISLAMIC"))
 
     def test_not_islamic_high_confidence_proposes_reject(self):
         d = decide(_clean_verdict(rel=0, cf=2), PriorStageResults(), "TRUSTED")
@@ -495,7 +508,7 @@ class ModerationEndToEndTests(TestCase):
     ):
         mock_classify.return_value = AiResult(
             verdict=_clean_verdict(
-                mus=3,
+                hat=3,
                 cf=2,
                 src="a",
             ),
@@ -528,7 +541,7 @@ class ModerationEndToEndTests(TestCase):
         self.assertFalse(clip.rejection_final)
         self.assertEqual(Strike.objects.filter(user=self.uploader).count(), 0)
         task = ReviewTask.objects.get(clip=clip, kind=ReviewTask.Kind.AUTO_REJECT)
-        self.assertEqual(task.proposed_code, "MUSIC")
+        self.assertEqual(task.proposed_code, "HATE")
 
         # Hidden from public feed & library
         feed_res = self.client.get("/api/v1/feed/", **self._auth(self.other_user))
@@ -697,14 +710,14 @@ class ModerationEndToEndTests(TestCase):
         self.assertEqual(norm.width, 1920)
         self.assertEqual(norm.height, 1280)
 
-    def test_v3_prompt_calibration_and_s4_text_filters(self):
+    def test_v4_prompt_calibration_and_s4_text_filters(self):
         from django.conf import settings
         from apps.moderation.ai.client import _load_system_prompt
         from apps.moderation.tasks import _check_text_s4
 
-        self.assertEqual(settings.MODERATION_PROMPT_VERSION, "v3")
-        prompt_text = _load_system_prompt("v3").lower()
-        self.assertIn("wordless background humming", prompt_text)
+        self.assertEqual(settings.MODERATION_PROMPT_VERSION, "v4")
+        prompt_text = _load_system_prompt("v4").lower()
+        self.assertIn("soft background sound", prompt_text)
         self.assertIn("generic secular motivational", prompt_text)
         self.assertIn("non-islamic image", prompt_text)
         self.assertIn("sadaqah jariyah", prompt_text)

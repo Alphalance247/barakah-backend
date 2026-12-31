@@ -282,7 +282,11 @@ def verify_submission(clip_id: str) -> ModerationRun | None:
                 clip,
                 kind=kind,
                 priority=priority,
-                reviewer_note=ai_result.error[:300] if ai_result.error else "",
+                reviewer_note=(
+                    ai_result.error[:300]
+                    if ai_result.error
+                    else f"AI flagged: {decision.reason_code}" if decision.reason_code else ""
+                ),
             )
             run_outcome = ModerationRun.Outcome.HUMAN_REVIEW
 
