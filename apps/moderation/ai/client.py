@@ -37,7 +37,7 @@ class AiResult:
     verdict: AiVerdict | None
     blocked: bool = False
     model: str = ""
-    prompt_version: str = "v3"
+    prompt_version: str = "v4"
     tokens_prompt: int = 0
     tokens_cached: int = 0
     tokens_output: int = 0
@@ -47,7 +47,7 @@ class AiResult:
     error: str = ""
 
 
-def _load_system_prompt(version: str = "v3") -> str:
+def _load_system_prompt(version: str = "v4") -> str:
     prompt_path = PROMPT_DIR / f"{version}.txt"
     return prompt_path.read_text(encoding="utf-8").strip()
 
@@ -99,7 +99,7 @@ def _run_gemini_request(
     *,
     escalate: bool = False,
 ) -> AiResult:
-    prompt_version = getattr(settings, "MODERATION_PROMPT_VERSION", "v3")
+    prompt_version = getattr(settings, "MODERATION_PROMPT_VERSION", "v4")
     model_name = (
         getattr(settings, "GEMINI_MODEL_ESCALATION", "gemini-3.5-flash")
         if escalate
@@ -285,8 +285,8 @@ def classify(
     else:
         parts.append(
             "[UPLOAD TYPE: VIDEO — Judge visuals, spoken content beneficence, and audio strictly: "
-            "allow beneficial Islamic speech (including gentle wordless humming only under speech) and Quran recitation; "
-            "flag songs (secular or religious/Arabic), musical instruments, non-beneficial speech, or generic non-Islamic motivation.]"
+            "allow beneficial Islamic speech and Quran recitation, including soft wordless humming, a low drone, or an ambient pad underneath them; "
+            "flag songs (secular or religious/Arabic), clearly played musical instruments, non-beneficial speech, or generic non-Islamic motivation.]"
         )
 
     if media.frames:
