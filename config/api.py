@@ -10,6 +10,7 @@ from ninja import NinjaAPI
 from ninja.errors import ValidationError as NinjaValidationError, HttpError
 from apps.accounts.api import auth_router, profiles_router, StructuredAPIError
 from apps.content.api import content_router, library_router
+from apps.content.creator_studio_api import creator_studio_router
 from apps.feed.api import feed_router
 from apps.interactions.api import interactions_router, saved_router
 from apps.moderation.api import moderation_router
@@ -128,6 +129,7 @@ api.add_router("/auth/", auth_router, tags=["Authentication & Onboarding"])
 api.add_router("/profiles/", profiles_router, tags=["User & Public Creator Profiles"])
 api.add_router("/feed/", feed_router, tags=["Finite Daily Feed"])
 api.add_router("/content/", content_router, tags=["Upload & Sacred Verification"])
+api.add_router("/creator-studio/", creator_studio_router, tags=["Verified Creator Studio"])
 api.add_router("/library/", library_router, tags=["Topic Library & Discovery"])
 api.add_router("/interactions/", interactions_router, tags=["Likes, Comments & Moderation"])
 api.add_router("/saved/", saved_router, tags=["Saved Collections & Fajr Reminders"])
