@@ -17,13 +17,18 @@ project has no Celery worker. It is idempotent.
 from datetime import timedelta
 import logging
 
-from django.core.files.storage import default_storage
 from django.core.management.base import BaseCommand
 from django.db import transaction
 from django.utils import timezone
 
 from apps.content.api import CLIP_DELETE_GRACE_DAYS
-from apps.content.models import Clip, ClipMediaAsset, ClipUploadAttachment
+from apps.content.media_cleanup import (
+    delete_hls_package,
+    delete_public_keys,
+    public_keys_for_clips,
+    unreferenced_keys,
+)
+from apps.content.models import Clip, ClipUploadAttachment
 from apps.moderation.services import purge_quarantined_media
 
 logger = logging.getLogger(__name__)
@@ -56,7 +61,10 @@ class Command(BaseCommand):
         expired = list(
             Clip.all_objects.filter(
                 deleted_at__isnull=False, deleted_at__lt=cutoff
-            ).only("id", "title", "video_file", "poster_image", "deleted_at")
+            ).only(
+                "id", "title", "video_file", "poster_image", "video_url",
+                "poster_url", "thumbnail_url", "deleted_at",
+            )
         )
         if not expired:
             self.stdout.write(
@@ -68,41 +76,12 @@ class Command(BaseCommand):
 
         clip_ids = [c.id for c in expired]
 
-        # Public storage keys this clip owns, minus anything another surviving
+        # Public storage keys these clips own, minus anything another surviving
         # clip still points at. Mirrors the account-deletion sweep so a shared
         # poster is never pulled out from under a live post.
-        candidate_keys: set[str] = set()
-        for clip in expired:
-            if clip.video_file and clip.video_file.name:
-                candidate_keys.add(clip.video_file.name)
-            if clip.poster_image and clip.poster_image.name:
-                candidate_keys.add(clip.poster_image.name)
-        for asset_name in ClipMediaAsset.objects.filter(
-            clip_id__in=clip_ids
-        ).values_list("file", flat=True):
-            if asset_name:
-                candidate_keys.add(asset_name)
-
-        keys_to_delete: list[str] = []
-        if candidate_keys:
-            survivors = (
-                set(
-                    Clip.all_objects.exclude(id__in=clip_ids)
-                    .filter(video_file__in=candidate_keys)
-                    .values_list("video_file", flat=True)
-                )
-                | set(
-                    Clip.all_objects.exclude(id__in=clip_ids)
-                    .filter(poster_image__in=candidate_keys)
-                    .values_list("poster_image", flat=True)
-                )
-                | set(
-                    ClipMediaAsset.objects.exclude(clip_id__in=clip_ids)
-                    .filter(file__in=candidate_keys)
-                    .values_list("file", flat=True)
-                )
-            )
-            keys_to_delete = sorted(candidate_keys - survivors)
+        keys_to_delete = sorted(
+            unreferenced_keys(public_keys_for_clips(expired), excluding_clip_ids=clip_ids)
+        )
 
         quarantined = [
             att.media
@@ -136,17 +115,9 @@ class Command(BaseCommand):
             # moderation record of this clip outlives the clip itself.
             deleted_rows, _ = Clip.all_objects.filter(id__in=clip_ids).delete()
 
-        destroyed_keys = 0
-        for storage_key in keys_to_delete:
-            try:
-                default_storage.delete(storage_key)
-                destroyed_keys += 1
-            except Exception:
-                logger.warning(
-                    "Could not delete public object %s while purging a deleted clip",
-                    storage_key,
-                    exc_info=True,
-                )
+        destroyed_keys = delete_public_keys(keys_to_delete)
+        for clip_id in clip_ids:
+            delete_hls_package(clip_id)
 
         self.stdout.write("")
         self.stdout.write(

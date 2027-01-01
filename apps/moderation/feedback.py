@@ -205,6 +205,7 @@ def build_rejection_feedback(
             }
         return None
 
+    from apps.moderation.appeals import appeal_block_reason, appeal_deadline
     from apps.moderation.models import Appeal, Strike
 
     code = (clip.rejection_code or "NOT_ISLAMIC").upper()
@@ -242,11 +243,7 @@ def build_rejection_feedback(
             }
 
     existing_appeal = Appeal.objects.filter(clip=clip).first()
-    can_appeal = bool(
-        is_final
-        and code not in ("DUPLICATE_REJECTED", "TECHNICAL")
-        and existing_appeal is None
-    )
+    can_appeal = is_final and appeal_block_reason(clip, timezone.now()) is None
 
     return {
         "code": code,
@@ -262,6 +259,7 @@ def build_rejection_feedback(
         "guideline_url": f"/guidelines#{code.lower()}",
         "strike": strike_payload,
         "can_appeal": can_appeal,
+        "appeal_deadline": appeal_deadline(clip).isoformat() if can_appeal else None,
         "appeal_status": existing_appeal.status if existing_appeal else None,
         "preview_url": preview_url,
     }

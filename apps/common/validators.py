@@ -101,6 +101,19 @@ _BLOCKED_REGEX = re.compile(
 MAX_UPLOAD_FILE_BYTES = 100 * 1024 * 1024  # 100 MB (normalized/compressed on upload)
 MAX_AVATAR_FILE_BYTES = 5 * 1024 * 1024  # 5 MB
 
+MAX_IMAGE_PIXELS = 50_000_000  # a 20 KB PNG can otherwise decode to hundreds of MB
+
+# Content types derived from the validated bytes; the client's header is never trusted
+SAFE_CONTENT_TYPES = {
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".jpg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
 ALLOWED_IMAGE_FORMATS = {
     "JPEG": ".jpg",
     "PNG": ".png",
@@ -159,11 +172,15 @@ def validate_uploaded_media(
 
             file.seek(0)
             with Image.open(file) as img:
+                if img.width * img.height > MAX_IMAGE_PIXELS:
+                    raise ValidationError("Image dimensions are too large (50 megapixels max).")
                 img.verify()
                 fmt = (img.format or "").upper()
             file.seek(0)
             if fmt in ALLOWED_IMAGE_FORMATS:
                 return "image", ALLOWED_IMAGE_FORMATS[fmt]
+        except ValidationError:
+            raise
         except Exception:
             try:
                 file.seek(0)

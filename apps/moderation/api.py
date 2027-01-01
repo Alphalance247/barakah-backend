@@ -3,7 +3,7 @@ Moderation Review Queue & Private Quarantine Media Preview APIs (/api/v1/moderat
 All review endpoints require staff or MODERATOR role.
 """
 from datetime import timedelta
-import mimetypes
+from pathlib import Path
 import re
 
 from django.db.models import Q
@@ -15,7 +15,7 @@ from apps.accounts.api import StructuredAPIError
 from apps.accounts.auth import get_optional_user, require_authenticated_user
 from apps.accounts.models import User
 from apps.common.ratelimit import rate_limit
-from apps.common.validators import parse_uuid_or_none
+from apps.common.validators import SAFE_CONTENT_TYPES, parse_uuid_or_none
 from apps.content.models import Clip, ClipUploadAttachment, UploadedMedia
 from apps.moderation.feedback import (
     PRESET_REVIEWER_NOTES,
@@ -29,7 +29,9 @@ from apps.moderation.schemas import ReviewDecisionInput
 from apps.moderation.services import (
     confirm_rejection,
     get_media_preview_url,
+    get_quarantine_storage,
     overturn_rejection,
+    MediaUnavailable,
     publish,
     read_quarantine_bytes,
     reject,
@@ -42,6 +44,7 @@ moderation_router = Router()
 
 RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 CLAIM_TTL_MINUTES = 10
+MAX_RANGE_BYTES = 2 * 1024 * 1024  # a smaller 206 than asked for is valid
 
 
 def _require_reviewer(request: HttpRequest) -> User:
@@ -87,38 +90,40 @@ def stream_quarantine_preview(request: HttpRequest, media_id: str, token: str = 
     if not authorized:
         raise Http404("Preview link expired or unauthorized.")
 
+    # Never serve the stored client-supplied type: it would let an upload run as HTML here
+    content_type = SAFE_CONTENT_TYPES.get(
+        Path(upload.storage_key).suffix.lower(), "application/octet-stream"
+    )
+    storage = get_quarantine_storage()
     try:
-        data = read_quarantine_bytes(upload.storage_key)
+        total_size = storage.size(upload.storage_key)
+        range_header = request.headers.get("Range", "").strip()
+        m = RANGE_RE.match(range_header) if range_header else None
+
+        if m and total_size > 0:
+            start = int(m.group(1)) if m.group(1) else 0
+            end = int(m.group(2)) if m.group(2) else total_size - 1
+            end = min(end, total_size - 1, start + MAX_RANGE_BYTES - 1)
+            if start >= total_size or start > end:
+                resp = HttpResponse(status=416)
+                resp["Content-Range"] = f"bytes */{total_size}"
+                return resp
+            with storage.open(upload.storage_key, "rb") as fh:
+                fh.seek(start)
+                chunk = fh.read(end - start + 1)
+            resp = HttpResponse(chunk, status=206, content_type=content_type)
+            resp["Content-Range"] = f"bytes {start}-{end}/{total_size}"
+        else:
+            chunk = read_quarantine_bytes(upload.storage_key)
+            resp = HttpResponse(chunk, status=200, content_type=content_type)
     except Exception:
         raise Http404("Quarantined media file is no longer available.")
 
-    content_type = (
-        upload.mime
-        or mimetypes.guess_type(upload.storage_key)[0]
-        or "application/octet-stream"
-    )
-    total_size = len(data)
-    range_header = request.headers.get("Range", "").strip()
-    m = RANGE_RE.match(range_header) if range_header else None
-
-    if m and total_size > 0:
-        start = int(m.group(1)) if m.group(1) else 0
-        end = int(m.group(2)) if m.group(2) else total_size - 1
-        end = min(end, total_size - 1)
-        if start >= total_size or start > end:
-            resp = HttpResponse(status=416)
-            resp["Content-Range"] = f"bytes */{total_size}"
-            return resp
-        chunk = data[start : end + 1]
-        resp = HttpResponse(chunk, status=206, content_type=content_type)
-        resp["Content-Length"] = str(len(chunk))
-        resp["Content-Range"] = f"bytes {start}-{end}/{total_size}"
-    else:
-        resp = HttpResponse(data, status=200, content_type=content_type)
-        resp["Content-Length"] = str(total_size)
-
+    resp["Content-Length"] = str(len(chunk))
     resp["Accept-Ranges"] = "bytes"
     resp["Cache-Control"] = "private, no-store"
+    resp["X-Content-Type-Options"] = "nosniff"
+    resp["Content-Security-Policy"] = "default-src 'none'; sandbox"
     return resp
 
 
@@ -338,6 +343,18 @@ def decide_review_task(
     action = payload.action
     now = timezone.now()
 
+    # A leftover task must not reverse a final decision. Only an appeal reopens one.
+    final_statuses = (Clip.VerificationStatus.REJECTED, Clip.VerificationStatus.REMOVED)
+    if task.kind != ReviewTask.Kind.APPEAL and task.clip.verification_status in final_statuses:
+        ReviewTask.objects.filter(id=task.id).update(
+            status=ReviewTask.Status.DONE, decision="SUPERSEDED", done_at=now
+        )
+        raise StructuredAPIError(
+            status_code=409,
+            code="CLIP_ALREADY_DECIDED",
+            message="A final decision has already been made on this item.",
+        )
+
     if action in ("confirm_rejection", "reject", "remove"):
         code = (payload.reason_code or task.proposed_code or "").strip().upper()
         part = (payload.part or task.proposed_part or "").strip().upper()
@@ -404,7 +421,14 @@ def decide_review_task(
         }
 
     if action == "overturn_rejection":
-        clip = overturn_rejection(task, by=reviewer, reviewer_note=payload.reviewer_note)
+        try:
+            clip = overturn_rejection(task, by=reviewer, reviewer_note=payload.reviewer_note)
+        except MediaUnavailable:
+            raise StructuredAPIError(
+                status_code=409,
+                code="MEDIA_UNAVAILABLE",
+                message="The file for this item is no longer stored, so it cannot be published.",
+            )
         return {
             "status": "decided",
             "task_id": str(task.id),
@@ -416,7 +440,11 @@ def decide_review_task(
         ClipReport.objects.filter(
             clip=task.clip, status=ClipReport.Status.OPEN
         ).update(status=ClipReport.Status.DISMISSED)
-        clip = publish(task.clip, by=f"reviewer:{reviewer.id}")
+        clip = publish(
+            task.clip,
+            by=f"reviewer:{reviewer.id}",
+            reopen=task.kind == ReviewTask.Kind.APPEAL,
+        )
         task.status = ReviewTask.Status.DONE
         task.claimed_by = reviewer
         task.decision = "DISMISSED_REPORT"
@@ -440,7 +468,11 @@ def decide_review_task(
         }
 
     # action == "approve"
-    clip = publish(task.clip, by=f"reviewer:{reviewer.id}")
+    clip = publish(
+        task.clip,
+        by=f"reviewer:{reviewer.id}",
+        reopen=task.kind == ReviewTask.Kind.APPEAL,
+    )
     task.status = ReviewTask.Status.DONE
     task.claimed_by = reviewer
     task.decision = "APPROVED"

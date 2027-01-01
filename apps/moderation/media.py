@@ -14,15 +14,14 @@ import random
 import shutil
 import subprocess
 import tempfile
-import threading
 from typing import Literal
 
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
-from django.db import close_old_connections
 from PIL import Image, ImageOps
 
+from apps.common import background
 from apps.content.models import UploadedMedia
 from apps.moderation.services import get_quarantine_storage, read_quarantine_bytes
 
@@ -66,6 +65,7 @@ class PreparedMedia:
     frame_timestamps_ms: list[int] = field(default_factory=list)
     frame_phashes: list[int] = field(default_factory=list)
     audio: bytes | None = None
+    audio_missing: bool = False  # the video has an audio track we failed to extract
     fallback_video_bytes: bytes | None = None
     fallback_video_mime: str = "video/mp4"
 
@@ -607,49 +607,47 @@ def package_hls_to_storage(
         return default_storage.url(saved_master_key)
 
 
-def enqueue_hls_packaging(clip_id: str, video_bytes: bytes, suffix: str = ".mp4") -> None:
+def _package_hls_for_clip(clip_id: str) -> None:
+    from apps.content.media_cleanup import delete_hls_package
+    from apps.content.models import Clip
+
+    live = Clip.objects.filter(id=clip_id, verification_status=Clip.VerificationStatus.APPROVED)
+    clip = live.first()
+    if not clip or not clip.video_file:
+        return
+    try:
+        with clip.video_file.open("rb") as source:
+            video_bytes = source.read()
+        manifest_url = package_hls_to_storage(video_bytes, clip_id=clip_id, suffix=".mp4")
+        if not manifest_url:
+            return
+        # The clip may have been taken down while ffmpeg was running
+        if live.update(hls_manifest_url=manifest_url):
+            logger.info("HLS adaptive manifest packaged for clip %s", clip_id)
+        else:
+            delete_hls_package(clip_id)
+    except Exception:
+        logger.warning(
+            "Background HLS packaging failed for clip %s; MP4 fallback remains active",
+            clip_id,
+            exc_info=True,
+        )
+
+
+def enqueue_hls_packaging(clip_id: str) -> None:
     """
-    Runs multi-bitrate HLS packaging asynchronously after publish commits so publishing
-    stays instant while the clip upgrades from MP4 to adaptive HLS within seconds.
-    Skipped automatically during synchronous test runs (`MODERATION_SYNC_MODE=True`).
+    Queues multi-bitrate HLS packaging after publish commits so publishing stays
+    instant while the clip upgrades from MP4 to adaptive HLS. Only the id is
+    queued, so waiting jobs hold no video in memory.
+    Skipped during synchronous test runs (`MODERATION_SYNC_MODE=True`).
     """
     if not getattr(settings, "BARAKAH_HLS_ENABLED", True):
         return
     if getattr(settings, "MODERATION_SYNC_MODE", False):
         return
-    if not shutil.which("ffmpeg") or not video_bytes:
+    if not shutil.which("ffmpeg"):
         return
-
-    def _worker():
-        from apps.content.models import Clip
-
-        close_old_connections()
-        try:
-            manifest_url = package_hls_to_storage(
-                video_bytes, clip_id=str(clip_id), suffix=suffix
-            )
-            if manifest_url:
-                Clip.all_objects.filter(id=clip_id).update(hls_manifest_url=manifest_url)
-                logger.info(
-                    "HLS adaptive manifest packaged for clip %s -> %s",
-                    clip_id,
-                    manifest_url,
-                )
-        except Exception:
-            logger.warning(
-                "Background HLS packaging failed for clip %s; MP4 fallback remains active",
-                clip_id,
-                exc_info=True,
-            )
-        finally:
-            close_old_connections()
-
-    t = threading.Thread(
-        target=_worker,
-        name=f"barakah-hls-{str(clip_id)[:8]}",
-        daemon=True,
-    )
-    t.start()
+    background.submit("media", _package_hls_for_clip, str(clip_id))
 
 
 def _normalize_video_with_ffmpeg(
@@ -1058,6 +1056,12 @@ def prepare_for_ai(uploads: list[UploadedMedia]) -> PreparedMedia:
         )
         if a_proc.returncode == 0 and out_audio.is_file() and out_audio.stat().st_size > 256:
             audio_bytes = out_audio.read_bytes()
+        audio_missing = False
+        if a_proc.returncode != 0:
+            probe = _run_ffprobe(str(src_path))
+            audio_missing = probe is None or any(
+                s.get("codec_type") == "audio" for s in probe.get("streams", [])
+            )
 
     return PreparedMedia(
         kind="video",
@@ -1067,4 +1071,5 @@ def prepare_for_ai(uploads: list[UploadedMedia]) -> PreparedMedia:
         frame_timestamps_ms=timestamps_ms,
         frame_phashes=phashes,
         audio=audio_bytes,
+        audio_missing=audio_missing,
     )

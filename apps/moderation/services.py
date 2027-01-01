@@ -23,7 +23,9 @@ from django.db.models import F
 from django.utils import timezone
 
 from apps.accounts.models import User
+from apps.content.media_cleanup import take_down_public_media
 from apps.content.models import Clip, ClipMediaAsset, ClipUploadAttachment, UploadedMedia
+from apps.moderation.appeals import NON_APPEALABLE_CODES, has_purged_media
 from apps.moderation.decision import Decision
 from apps.moderation.feedback import REASON_HEADLINES
 from apps.moderation.models import (
@@ -174,12 +176,12 @@ def set_step(clip: Clip, step: StepKey) -> None:
 
 def _upload_quarantined_media_to_public(
     clip: Clip,
-) -> tuple[list[tuple[UploadedMedia, int, str]], list[str], str, str, bytes]:
+) -> tuple[list[tuple[UploadedMedia, int, str]], list[str], str, str]:
     """
     Copies all quarantined attachments for `clip` into public storage OUTSIDE any DB transaction
     so network I/O (S3 upload) never holds a SQLite/Postgres transaction lock.
     Also generates an HD JPEG poster frame AND a lightweight 480px WebP grid thumbnail (~20 KB).
-    Returns `(published_entries, quarantine_keys_to_delete, auto_poster_key, auto_thumb_key, video_bytes_for_hls)`.
+    Returns `(published_entries, quarantine_keys_to_delete, auto_poster_key, auto_thumb_key)`.
     """
     from apps.moderation.media import (
         extract_video_poster_bytes,
@@ -200,7 +202,6 @@ def _upload_quarantined_media_to_public(
     )
     auto_poster_key = ""
     auto_thumb_key = ""
-    video_bytes_for_hls = b""
 
     for idx, att in enumerate(attachments):
         media = att.media
@@ -217,8 +218,6 @@ def _upload_quarantined_media_to_public(
             target_path = f"{folder}/{now.year}/{now.month:02d}/{uuid.uuid4().hex}{ext}"
 
             raw_bytes = read_quarantine_bytes(media.storage_key)
-            if media.media_type == UploadedMedia.MediaType.VIDEO and not video_bytes_for_hls:
-                video_bytes_for_hls = raw_bytes
             pub_key = ""
             last_exc: Exception | None = None
             for attempt in range(3):
@@ -302,7 +301,6 @@ def _upload_quarantined_media_to_public(
         quarantine_keys_to_delete,
         auto_poster_key,
         auto_thumb_key,
-        video_bytes_for_hls,
     )
 
 
@@ -375,7 +373,19 @@ def _record_published_media_in_db(
         )
 
 
-def publish(clip: Clip, *, by: str = "pipeline") -> Clip:
+class ClipAlreadyDecided(Exception):
+    """A reviewer rejected or removed this clip; only an appeal may publish it."""
+
+
+def _ensure_publishable(status: str, reopen: bool) -> None:
+    if not reopen and status in (
+        Clip.VerificationStatus.REJECTED,
+        Clip.VerificationStatus.REMOVED,
+    ):
+        raise ClipAlreadyDecided(status)
+
+
+def publish(clip: Clip, *, by: str = "pipeline", reopen: bool = False) -> Clip:
     """
     Approves and publishes a clip: copies quarantined media to public storage (S3/CloudFront)
     BEFORE opening the DB transaction, then atomically marks APPROVED, caches SHA-256 decisions,
@@ -383,16 +393,21 @@ def publish(clip: Clip, *, by: str = "pipeline") -> Clip:
     """
     from apps.moderation.media import enqueue_hls_packaging
 
+    _ensure_publishable(
+        Clip.all_objects.values_list("verification_status", flat=True).get(id=clip.id),
+        reopen,
+    )
+
     (
         published_entries,
         quarantine_keys_to_delete,
         auto_poster_key,
         auto_thumb_key,
-        video_bytes_for_hls,
     ) = _upload_quarantined_media_to_public(clip)
 
     with transaction.atomic():
         locked = Clip.all_objects.select_for_update().select_related("creator").get(id=clip.id)
+        _ensure_publishable(locked.verification_status, reopen)
         was_already_approved = locked.verification_status == Clip.VerificationStatus.APPROVED
 
         _record_published_media_in_db(
@@ -411,6 +426,7 @@ def publish(clip: Clip, *, by: str = "pipeline") -> Clip:
         locked.rejection_at_ms = None
         locked.rejection_note = ""
         locked.rejection_final = False
+        locked.rejection_final_at = None
         locked.rejection_reason = ""
         locked.verified_at = now
         locked.published_at = locked.published_at or now
@@ -424,6 +440,7 @@ def publish(clip: Clip, *, by: str = "pipeline") -> Clip:
                 "rejection_at_ms",
                 "rejection_note",
                 "rejection_final",
+                "rejection_final_at",
                 "rejection_reason",
                 "verified_at",
                 "published_at",
@@ -473,14 +490,12 @@ def publish(clip: Clip, *, by: str = "pipeline") -> Clip:
 
             transaction.on_commit(_cleanup_quarantine)
 
-        if video_bytes_for_hls and not (locked.hls_manifest_url or "").strip():
-            clip_id_str = str(locked.id)
-            hls_payload = video_bytes_for_hls
-            transaction.on_commit(
-                lambda cid=clip_id_str, payload=hls_payload: enqueue_hls_packaging(
-                    cid, payload, suffix=".mp4"
-                )
-            )
+        has_video = any(
+            media.media_type == UploadedMedia.MediaType.VIDEO
+            for media, _idx, _key in published_entries
+        )
+        if has_video and not (locked.hls_manifest_url or "").strip():
+            transaction.on_commit(lambda cid=str(locked.id): enqueue_hls_packaging(cid))
 
         if not was_already_approved:
             published_clip = locked
@@ -624,6 +639,21 @@ def mark_technical_error(clip: Clip, note: str = "") -> Clip:
     return clip
 
 
+def _withdraw_rejected_media(clip_id, *, purge: bool) -> None:
+    """Removes public copies and, when no appeal remains, the private copy too."""
+    take_down_public_media(clip_id)
+    if purge:
+        purge_quarantined_media(
+            list(
+                UploadedMedia.objects.filter(
+                    clip_attachments__clip_id=clip_id,
+                    status__in=(UploadedMedia.Status.UPLOADED, UploadedMedia.Status.ATTACHED),
+                )
+            ),
+            reason=f"clip {clip_id} rejected with no appeal left",
+        )
+
+
 def _finalize_human_rejection(
     clip: Clip,
     *,
@@ -653,6 +683,7 @@ def _finalize_human_rejection(
         locked.rejection_at_ms = at_ms
         locked.rejection_note = clean_user_note
         locked.rejection_final = True
+        locked.rejection_final_at = now
         locked.rejection_reason = REASON_HEADLINES.get(clean_code, "")
         locked.save(
             update_fields=[
@@ -663,22 +694,14 @@ def _finalize_human_rejection(
                 "rejection_at_ms",
                 "rejection_note",
                 "rejection_final",
+                "rejection_final_at",
                 "rejection_reason",
                 "updated_at",
             ]
         )
 
         # Record human-confirmed rejection hash so future exact duplicates are caught cheaply
-        quarantined_to_purge: list[UploadedMedia] = []
         for att in ClipUploadAttachment.objects.filter(clip=locked).select_related("media"):
-            # A finally-rejected clip will never be published, so its quarantine
-            # copy is dead weight: it can never be served, yet it was being kept
-            # forever and counted against the uploader's daily file ceiling.
-            if att.media.status in (
-                UploadedMedia.Status.UPLOADED,
-                UploadedMedia.Status.ATTACHED,
-            ):
-                quarantined_to_purge.append(att.media)
             if att.media.sha256:
                 FingerprintDecision.objects.update_or_create(
                     sha256=att.media.sha256,
@@ -689,25 +712,23 @@ def _finalize_human_rejection(
                         "decided_at": now,
                     },
                 )
-            # If this clip was previously published and is now removed, delete public copy
-            if (
-                final_status == Clip.VerificationStatus.REMOVED
-                and att.media.public_key
-            ):
-                try:
-                    default_storage.delete(att.media.public_key)
-                except Exception:
-                    logger.warning("Could not delete public object %s on clip removal", att.media.public_key)
 
-        if quarantined_to_purge:
-            # After commit: a rollback must not leave rows pointing at files we
-            # already deleted. Duplicate detection is unaffected because the
-            # sha256 lives on in FingerprintDecision above.
-            transaction.on_commit(
-                lambda media=list(quarantined_to_purge): purge_quarantined_media(
-                    media, reason=f"clip {clip.id} finalized as {final_status}"
-                )
-            )
+        # The file is kept for the appeal window (purge_stale_uploads removes it
+        # afterwards), unless no appeal is possible any more.
+        purge_now = clean_code in NON_APPEALABLE_CODES or bool(
+            task and task.kind == ReviewTask.Kind.APPEAL
+        )
+        transaction.on_commit(
+            lambda cid=locked.id, purge=purge_now: _withdraw_rejected_media(cid, purge=purge)
+        )
+
+        # A final decision closes every other open task, so none can reverse it
+        ReviewTask.objects.filter(
+            clip=locked,
+            status__in=(ReviewTask.Status.OPEN, ReviewTask.Status.CLAIMED),
+        ).exclude(id=task.id if task else None).exclude(
+            kind=ReviewTask.Kind.APPEAL
+        ).update(status=ReviewTask.Status.DONE, decision="SUPERSEDED", done_at=now)
 
         if strike and locked.creator_id:
             Strike.objects.create(
@@ -793,22 +814,35 @@ def confirm_rejection(
     )
 
 
+class MediaUnavailable(Exception):
+    """The clip's file has been purged, so it cannot be published."""
+
+
 def overturn_rejection(task: ReviewTask, *, by: User, reviewer_note: str = "") -> Clip:
-    """Human reviewer overturns an AUTO_REJECT or APPEAL -> revokes any strike & publishes Clip."""
-    now = timezone.now()
+    """Human reviewer overturns an AUTO_REJECT or APPEAL -> publishes Clip & revokes any strike."""
+    if has_purged_media(task.clip):
+        raise MediaUnavailable(str(task.clip_id))
+
+    # Publish first: if it fails, the task stays open and the strike untouched
+    clip = publish(
+        task.clip,
+        by=f"reviewer:{by.id}",
+        reopen=task.kind == ReviewTask.Kind.APPEAL,
+    )
+
     with transaction.atomic():
         if task.kind == ReviewTask.Kind.APPEAL:
-            Strike.objects.filter(clip=task.clip, revoked=False).update(revoked=True)
-            Appeal.objects.filter(clip=task.clip).update(status=Appeal.Status.OVERTURNED)
-            if task.clip.creator_id:
-                refresh_user_trust_level(task.clip.creator)
+            Strike.objects.filter(clip=clip, revoked=False).update(revoked=True)
+            Appeal.objects.filter(clip=clip).update(status=Appeal.Status.OVERTURNED)
+            if clip.creator_id:
+                refresh_user_trust_level(clip.creator)
 
         task.status = ReviewTask.Status.DONE
         task.claimed_by = by
         task.decision = "OVERTURNED"
         if reviewer_note:
             task.reviewer_note = reviewer_note
-        task.done_at = now
+        task.done_at = timezone.now()
         task.save(
             update_fields=[
                 "status",
@@ -819,7 +853,7 @@ def overturn_rejection(task: ReviewTask, *, by: User, reviewer_note: str = "") -
                 "updated_at",
             ]
         )
-    return publish(task.clip, by=f"reviewer:{by.id}")
+    return clip
 
 
 def reject(
@@ -856,6 +890,12 @@ def hide(clip: Clip, *, by: str = "reports") -> Clip:
     Clip.all_objects.filter(id=clip.id).update(
         verification_status=Clip.VerificationStatus.HIDDEN_PENDING_REVIEW
     )
+    FingerprintDecision.objects.filter(
+        decision=FingerprintDecision.Decision.APPROVED,
+        sha256__in=ClipUploadAttachment.objects.filter(clip=clip)
+        .exclude(media__sha256="")
+        .values("media__sha256"),
+    ).delete()
     clip.refresh_from_db()
     logger.info("Clip %s hidden pending review (by=%s)", clip.id, by)
     return clip

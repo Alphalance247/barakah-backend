@@ -15,8 +15,9 @@ Two kinds of dead weight accumulate:
    their own quota for 24 hours.
 
 2. FINALLY REJECTED -- `ATTACHED` rows on a clip that was finally rejected or
-   removed. `_finalize_human_rejection` now purges these as it goes; this
-   command is the backstop that catches anything rejected before that existed.
+   removed and can no longer be appealed: the appeal window has passed, the
+   appeal was refused, or the reason allows none. These files are kept until
+   this command runs, so it must be scheduled for them to be deleted.
 
     python manage.py purge_stale_uploads --dry-run
     python manage.py purge_stale_uploads --orphan-hours 48
@@ -24,9 +25,13 @@ Two kinds of dead weight accumulate:
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand
+from django.db.models import Q
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from apps.content.models import Clip, ClipUploadAttachment, UploadedMedia
+from apps.moderation.appeals import NON_APPEALABLE_CODES, appeal_window
+from apps.moderation.models import Appeal
 from apps.moderation.services import purge_quarantined_media
 
 DEFAULT_ORPHAN_HOURS = 48
@@ -72,11 +77,22 @@ class Command(BaseCommand):
         )
 
         # 2. Attachments of clips that will never be published.
+        closed_clips = (
+            Clip.all_objects.filter(
+                verification_status__in=FINAL_REJECTION_STATUSES,
+                rejection_final=True,
+            )
+            .annotate(decided_at=Coalesce("rejection_final_at", "updated_at"))
+            .filter(
+                Q(decided_at__lt=timezone.now() - appeal_window())
+                | Q(rejection_code__in=NON_APPEALABLE_CODES)
+                | Q(appeal__status=Appeal.Status.UPHELD)
+            )
+        )
         rejected = list(
             UploadedMedia.objects.filter(
                 status=UploadedMedia.Status.ATTACHED,
-                clip_attachments__clip__verification_status__in=FINAL_REJECTION_STATUSES,
-                clip_attachments__clip__rejection_final=True,
+                clip_attachments__clip__in=closed_clips,
             ).distinct()
         )
 

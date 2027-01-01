@@ -50,6 +50,8 @@ if not REDIS_URL:  # noqa: F405
         "default": {
             "BACKEND": "django.core.cache.backends.db.DatabaseCache",
             "LOCATION": "barakah_rate_limit_cache",
+            # The default of 300 entries lets other traffic evict auth counters
+            "OPTIONS": {"MAX_ENTRIES": 100_000, "CULL_FREQUENCY": 4},
         }
     }
 

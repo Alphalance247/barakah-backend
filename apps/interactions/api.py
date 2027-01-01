@@ -986,6 +986,10 @@ def list_saved_and_collections(
     )
 
 
+SAVED_WATCH_PAGE_SIZE = 100
+SAVED_WATCH_FOCUS_LEAD_IN = 2
+
+
 @saved_router.get("/watch", response=SavedWatchResponseSchema)
 @rate_limit("saved_watch", limit=90, window_seconds=60)
 def get_saved_watch_queue(
@@ -994,6 +998,8 @@ def get_saved_watch_queue(
     collection_id: str = "",
     filter_category: str = "all",
     q: str = "",
+    cursor: int = 0,
+    limit: int = SAVED_WATCH_PAGE_SIZE,
 ):
     """
     Protected Endpoint: Returns the user's bookmarked clips as full playable `FeedClipSchema` objects
@@ -1036,24 +1042,56 @@ def get_saved_watch_queue(
     elif clean_filter == "series":
         saved_qs = saved_qs.exclude(clip__filter_key__iexact="duas")
 
+    # Order and dedupe on ids alone, then hydrate only the requested window
+    ordered_ids = list(
+        dict.fromkeys(
+            saved_qs.filter(
+                clip__verification_status=Clip.VerificationStatus.APPROVED,
+                clip__deleted_at__isnull=True,
+            ).values_list("clip_id", flat=True)
+        )
+    )
+    total_count = len(ordered_ids)
+    safe_limit = max(1, min(int(limit), SAVED_WATCH_PAGE_SIZE))
+    focus_uuid = parse_uuid_or_none(clean_focus) if clean_focus else None
+    if cursor:
+        start_idx = max(0, min(int(cursor), total_count))
+    elif focus_uuid and focus_uuid in ordered_ids:
+        start_idx = max(0, ordered_ids.index(focus_uuid) - SAVED_WATCH_FOCUS_LEAD_IN)
+    else:
+        start_idx = 0
+    end_idx = min(start_idx + safe_limit, total_count)
+    window_ids = ordered_ids[start_idx:end_idx]
+    clip_by_id = {
+        c.id: c
+        for c in Clip.objects.filter(id__in=window_ids)
+        .select_related("creator")
+        .prefetch_related("media_assets")
+    }
+
     liked_clip_ids = {
         str(cid)
-        for cid in ClipLike.objects.filter(user=user).values_list("clip_id", flat=True)
+        for cid in ClipLike.objects.filter(user=user, clip_id__in=window_ids).values_list(
+            "clip_id", flat=True
+        )
     }
     reshared_clip_ids = {
         str(cid)
-        for cid in ClipReshare.objects.filter(user=user).values_list("clip_id", flat=True)
+        for cid in ClipReshare.objects.filter(user=user, clip_id__in=window_ids).values_list(
+            "clip_id", flat=True
+        )
     }
-    follows = list(
-        CreatorFollow.objects.filter(follower=user).select_related("creator")
+    followed_creator_ids = set(
+        CreatorFollow.objects.filter(
+            follower=user, creator_id__in=[c.creator_id for c in clip_by_id.values()]
+        ).values_list("creator_id", flat=True)
     )
-    followed_creator_ids = {rel.creator_id for rel in follows}
 
     seen_ids: set[str] = set()
     serialized_clips: list[FeedClipSchema] = []
-    for sc in saved_qs:
-        clip = sc.clip
-        if clip.verification_status != Clip.VerificationStatus.APPROVED:
+    for clip_id in window_ids:
+        clip = clip_by_id.get(clip_id)
+        if clip is None:
             continue
         cid = str(clip.id)
         if cid in seen_ids:
@@ -1135,9 +1173,12 @@ def get_saved_watch_queue(
     return SavedWatchResponseSchema(
         collection_id=clean_col_id or None,
         collection_title=collection_title,
-        total_count=len(serialized_clips),
+        total_count=total_count,
         initial_index=initial_index,
         clips=serialized_clips,
+        cursor=start_idx,
+        next_cursor=end_idx if end_idx < total_count else None,
+        has_more=end_idx < total_count,
     )
 
 

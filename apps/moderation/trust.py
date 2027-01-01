@@ -93,6 +93,8 @@ def count_uploads_last_24h(user: User) -> int:
     return (
         UploadedMedia.objects.filter(owner=user, created_at__gte=cutoff)
         .exclude(status=UploadedMedia.Status.PURGED)
+        # Rejected files are kept for appeals, which is no reason to charge for them
+        .exclude(clip_attachments__clip__rejection_final=True)
         .count()
     )
 

@@ -33,6 +33,7 @@ class RejectionFeedbackSchema(Schema):
     guideline_url: str
     strike: StrikeNoticeSchema | None = None
     can_appeal: bool = False
+    appeal_deadline: str | None = None
     appeal_status: str | None = None
     preview_url: str = ""
 

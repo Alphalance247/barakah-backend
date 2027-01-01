@@ -9,6 +9,7 @@ Security guarantees:
 - Supports explicit custom keys (`key_override`) for per-account / per-email rate limiting
   in addition to per-IP / per-user limiting.
 """
+import logging
 import threading
 import time
 from functools import wraps
@@ -17,6 +18,7 @@ from django.conf import settings
 from django.core.cache import cache
 from django.http import HttpRequest
 
+logger = logging.getLogger(__name__)
 _LOCAL_RL_LOCK = threading.Lock()
 
 
@@ -68,10 +70,30 @@ def _atomic_increment(cache_key: str, timeout: int) -> int:
     with _LOCAL_RL_LOCK:
         cache.add(cache_key, 0, timeout=timeout)
         try:
-            return int(cache.incr(cache_key))
+            count = int(cache.incr(cache_key))
+            # The database cache resets the expiry to 5 minutes on every incr
+            cache.touch(cache_key, timeout)
+            return count
         except ValueError:
             cache.set(cache_key, 1, timeout=timeout)
             return 1
+
+
+def _cache_key(scope: str, identifier: str, window_seconds: int) -> str:
+    return f"barakah_rl:{scope}:{identifier}:{int(time.time()) // window_seconds}"
+
+
+def refund_rate_limit(scope: str, key: str, window_seconds: int) -> None:
+    """Gives back an attempt counted by `enforce_rate_limit`, e.g. after a successful login."""
+    try:
+        cache_key = _cache_key(scope, key, window_seconds)
+        with _LOCAL_RL_LOCK:
+            cache.decr(cache_key)
+            cache.touch(cache_key, window_seconds + 2)
+    except ValueError:
+        pass  # the window rolled over
+    except Exception:
+        logger.warning("Could not refund rate limit %s", scope, exc_info=True)
 
 
 def check_rate_limit(
@@ -87,9 +109,8 @@ def check_rate_limit(
     """
     identifier = key_override or get_client_identifier(request)
     now = int(time.time())
-    bucket = now // window_seconds
     retry_after = max(1, window_seconds - (now % window_seconds))
-    cache_key = f"barakah_rl:{scope}:{identifier}:{bucket}"
+    cache_key = _cache_key(scope, identifier, window_seconds)
 
     try:
         new_count = _atomic_increment(cache_key, timeout=window_seconds + 2)

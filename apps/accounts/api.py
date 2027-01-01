@@ -9,14 +9,17 @@ import logging
 import re
 import secrets
 from urllib.parse import urlparse
+import urllib.request
 import uuid
 from django.conf import settings
 from django.contrib.auth import authenticate, login as django_login, logout as django_logout
+from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.files.storage import default_storage
 from django.core.mail import send_mail
 from django.db import IntegrityError, transaction
-from django.db.models import F, Max, Q
+from django.db.models import Count, F, Max, Q, Value
+from django.db.models.functions import Lower, Replace
 from django.http import HttpRequest, HttpResponse
 from django.utils import timezone
 from ninja import File, Router, UploadedFile
@@ -27,15 +30,21 @@ from apps.common.cdn import (
     resolve_cdn_video_url,
     resolve_clip_media_payload,
 )
-from apps.common.ratelimit import enforce_rate_limit, rate_limit
+from apps.common.ratelimit import enforce_rate_limit, rate_limit, refund_rate_limit
 from apps.common.validators import (
+    SAFE_CONTENT_TYPES,
     MAX_AVATAR_FILE_BYTES,
     MAX_AVATAR_URL_LENGTH,
     clean_avatar_url,
     parse_uuid_or_none,
     validate_uploaded_media,
 )
-from apps.content.models import Topic, Clip, ClipMediaAsset
+from apps.content.media_cleanup import (
+    delete_hls_package,
+    public_keys_for_clips,
+    unreferenced_keys,
+)
+from apps.content.models import Topic, Clip
 from apps.feed.schemas import FeedClipSchema
 from apps.interactions.models import (
     ClipLike,
@@ -44,6 +53,7 @@ from apps.interactions.models import (
     CommentLike,
     SavedClip,
 )
+from .known_device import known_device_id, remember_device
 from .auth import (
     WS_TICKET_EXPIRY_SECONDS,
     create_access_token,
@@ -54,6 +64,9 @@ from .auth import (
 )
 
 logger = logging.getLogger(__name__)
+
+TOPICS_CACHE_KEY = "barakah:onboarding_topics"
+TOPICS_CACHE_SECONDS = 300
 from .models import (
     User,
     PasswordResetRequest,
@@ -355,6 +368,10 @@ def _get_auth_cookie_samesite() -> str:
     return value if value in ("Lax", "Strict", "None") else "Lax"
 
 
+def _remember_device(request, response: HttpResponse, user: User) -> None:
+    remember_device(request, response, user, samesite=_get_auth_cookie_samesite())
+
+
 def _clear_auth_cookies(response: HttpResponse) -> None:
     samesite = _get_auth_cookie_samesite()
     response.delete_cookie("barakah_http_token", path="/", samesite=samesite)
@@ -527,6 +544,7 @@ def verify_email_code(request, response: HttpResponse, payload: VerifyEmailCodeI
     django_login(request, user)
     token = create_access_token(user)
     _set_auth_cookie(response, token)
+    _remember_device(request, response, user)
 
     # Route directly into the feed; topic personalization is shown later as an in-feed pop-up once the user scrolls.
     next_step = "/feed"
@@ -568,13 +586,28 @@ def login(request, response: HttpResponse, payload: LoginInput):
     Returns a uniform 401 INVALID_CREDENTIALS error to prevent email enumeration.
     """
     normalized_email = payload.email.lower().strip()
+    local, _, domain = normalized_email.partition("@")
+    account_key = (
+        f"{local.replace('.', '')}@{domain}" if domain == "gmail.com" else normalized_email
+    )
     existing_user = User.objects.filter(email__iexact=normalized_email).first()
-    if not existing_user and normalized_email.endswith("@gmail.com"):
-        local_nodots = normalized_email.split("@")[0].replace(".", "")
-        for candidate in User.objects.filter(email__iendswith="@gmail.com"):
-            if candidate.email.split("@")[0].replace(".", "").lower() == local_nodots:
-                existing_user = candidate
-                break
+    if not existing_user and domain == "gmail.com":
+        existing_user = (
+            User.objects.filter(email__iendswith="@gmail.com")
+            .annotate(dotless=Replace(Lower("email"), Value("."), Value("")))
+            .filter(dotless=account_key.replace(".", ""))
+            .first()
+        )
+
+    # Failed attempts only. A browser that has signed in to this account before has
+    # its own allowance; all other browsers share the account's.
+    device_id = known_device_id(request, existing_user) if existing_user else None
+    scope, key = (
+        ("auth_login_device", f"device:{device_id}")
+        if device_id
+        else ("auth_login_account", f"email:{account_key}")
+    )
+    enforce_rate_limit(request, scope=scope, limit=10, window_seconds=900, key_override=key)
 
     user = (
         authenticate(request, username=existing_user.email, password=payload.password)
@@ -588,9 +621,11 @@ def login(request, response: HttpResponse, payload: LoginInput):
             message="Invalid email or password. Please check your credentials and try again.",
         )
 
+    refund_rate_limit(scope, key, window_seconds=900)
     django_login(request, user)
     token = create_access_token(user)
     _set_auth_cookie(response, token)
+    _remember_device(request, response, user)
 
     # Never bypass email verification on login: unverified accounts must verify their 6-digit code first
     if not user.is_email_verified:
@@ -790,8 +825,12 @@ def google_oauth_login(request, response: HttpResponse, payload: GoogleAuthInput
             user.google_sub = google_sub
             update_fields.append("google_sub")
         if not user.is_email_verified:
+            # Whoever registered this address never proved they own it: drop their
+            # password and revoke their tokens before the real owner takes over.
+            user.set_unusable_password()
+            user.token_version = int(user.token_version or 1) + 1
             user.is_email_verified = True
-            update_fields.append("is_email_verified")
+            update_fields.extend(["is_email_verified", "password", "token_version"])
         if not (user.avatar_url or "").strip() and google_picture:
             user.avatar_url = google_picture
             update_fields.append("avatar_url")
@@ -820,6 +859,7 @@ def google_oauth_login(request, response: HttpResponse, payload: GoogleAuthInput
     django_login(request, user, backend="django.contrib.auth.backends.ModelBackend")
     token = create_access_token(user)
     _set_auth_cookie(response, token)
+    _remember_device(request, response, user)
 
     # Land straight in the feed; topic preferences are gathered via a delayed in-feed sheet after scrolling.
     next_step = "/feed"
@@ -902,7 +942,7 @@ def request_password_reset(request, payload: ForgotPasswordInput):
 
 @auth_router.post("/reset-password")
 @rate_limit("auth_reset_password", limit=10, window_seconds=60)
-def confirm_password_reset(request, payload: ResetPasswordConfirmInput):
+def confirm_password_reset(request, response: HttpResponse, payload: ResetPasswordConfirmInput):
     """
     Verifies the 6-digit reset code for the user's email, sets their new Argon2id password,
     and increments `token_version` so all previously issued JWTs are immediately revoked.
@@ -935,6 +975,8 @@ def confirm_password_reset(request, payload: ResetPasswordConfirmInput):
     user.is_email_verified = True
     user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
     user.save(update_fields=["password", "is_email_verified", "token_version"])
+    # Lets the owner sign in here even while strangers keep the account limit full
+    _remember_device(request, response, user)
 
     return {
         "status": "password_updated",
@@ -944,8 +986,13 @@ def confirm_password_reset(request, payload: ResetPasswordConfirmInput):
 
 
 @auth_router.get("/topics")
+@rate_limit("topics_read", limit=120, window_seconds=60)
 def list_onboarding_topics(request):
     """Returns curated Islamic learning topics with live approved clip counts from the database."""
+    cached = cache.get(TOPICS_CACHE_KEY)
+    if cached is not None:
+        return cached
+
     topics = list(Topic.objects.all().order_by("created_at"))
     approved_clips = list(
         Clip.objects.filter(verification_status=Clip.VerificationStatus.APPROVED).values(
@@ -989,7 +1036,9 @@ def list_onboarding_topics(request):
                 "filledIcon": t.slug == "quran",
             }
         )
-    return {"topics": results}
+    payload = {"topics": results}
+    cache.set(TOPICS_CACHE_KEY, payload, TOPICS_CACHE_SECONDS)
+    return payload
 
 
 @auth_router.put("/onboarding-topics")
@@ -1419,6 +1468,7 @@ def upload_my_avatar(request: HttpRequest, file: UploadedFile = File(...)):
         ) from exc
 
     rel_path = f"avatars/{user.id}/{uuid.uuid4().hex}{canonical_ext}"
+    file.content_type = SAFE_CONTENT_TYPES[canonical_ext]
     saved_key = default_storage.save(rel_path, file)
     storage_url = default_storage.url(saved_key)
     resolved_url = (
@@ -1542,17 +1592,7 @@ def delete_my_account(
         if avatar_key:
             keys_to_delete.append(avatar_key)
 
-        for clip in user_clips:
-            if clip.video_file and clip.video_file.name:
-                candidate_media_keys.add(clip.video_file.name)
-            if clip.poster_image and clip.poster_image.name:
-                candidate_media_keys.add(clip.poster_image.name)
-
-        for asset_name in ClipMediaAsset.objects.filter(
-            clip_id__in=user_clip_ids
-        ).values_list("file", flat=True):
-            if asset_name:
-                candidate_media_keys.add(asset_name)
+        candidate_media_keys |= public_keys_for_clips(user_clips)
 
         # Permanently delete the User row (cascades all owned clips, collections, saves, follows, sessions, OTPs)
         user.delete()
@@ -1560,28 +1600,7 @@ def delete_my_account(
         # Only delete S3 media keys that are no longer referenced by ANY remaining clip or media asset.
         # all_objects: a soft-deleted clip still points at its media, so it has
         # to count as a reference or we would delete a file still in use.
-        if candidate_media_keys:
-            still_referenced_videos = set(
-                Clip.all_objects.filter(
-                    video_file__in=candidate_media_keys
-                ).values_list("video_file", flat=True)
-            )
-            still_referenced_posters = set(
-                Clip.all_objects.filter(
-                    poster_image__in=candidate_media_keys
-                ).values_list("poster_image", flat=True)
-            )
-            still_referenced_assets = set(
-                ClipMediaAsset.objects.filter(
-                    file__in=candidate_media_keys
-                ).values_list("file", flat=True)
-            )
-            shared_keys = (
-                still_referenced_videos
-                | still_referenced_posters
-                | still_referenced_assets
-            )
-            keys_to_delete.extend(sorted(candidate_media_keys - shared_keys))
+        keys_to_delete.extend(sorted(unreferenced_keys(candidate_media_keys)))
 
         # Recalculate exact live counts on affected remaining records
         for cid in liked_clip_ids:
@@ -1617,6 +1636,9 @@ def delete_my_account(
             User.objects.filter(id=uid).update(
                 following_count=CreatorFollow.objects.filter(follower_id=uid).count()
             )
+
+        for clip_id in user_clip_ids:
+            transaction.on_commit(lambda cid=clip_id: delete_hls_package(cid))
 
         if keys_to_delete:
             def _cleanup_storage_keys(keys: list[str]) -> None:
@@ -1701,19 +1723,25 @@ def get_public_creator_profile(
     reels_count = 0
     posts_count = 0
     topics_seen: list[str] = []
-    meta_rows = list(base_qs.values_list("format", "category_label", "filter_key"))
-    for fmt, cat_label, fkey in meta_rows:
-        if fmt == Clip.FormatChoices.LECTURE_URL:
-            lectures_count += 1
-        elif fmt == Clip.FormatChoices.POST:
-            posts_count += 1
+    meta_rows = (
+        base_qs.order_by()
+        .values("format", "category_label", "filter_key")
+        .annotate(total=Count("id"), latest=Max("created_at"))
+        .order_by("-latest")
+    )
+    uploads_count = 0
+    for row in meta_rows:
+        uploads_count += row["total"]
+        if row["format"] == Clip.FormatChoices.LECTURE_URL:
+            lectures_count += row["total"]
+        elif row["format"] == Clip.FormatChoices.POST:
+            posts_count += row["total"]
         else:
-            reels_count += 1
-        topic_tag = (cat_label or fkey or "Reflection").split("•")[0].strip()
+            reels_count += row["total"]
+        label = row["category_label"] or row["filter_key"] or "Reflection"
+        topic_tag = label.split("•")[0].strip()
         if topic_tag and topic_tag not in topics_seen:
             topics_seen.append(topic_tag)
-
-    uploads_count = len(meta_rows)
 
     # Apply requested format tab and topic filters before slicing 5 items
     clean_tab = (tab or "all").strip().lower()
@@ -1732,17 +1760,17 @@ def get_public_creator_profile(
     safe_limit = max(1, min(int(limit), 50))
 
     if clean_topic and clean_topic.lower() not in ("all", "all topics"):
-        matching_clips = [
-            c
-            for c in filtered_qs
-            if (c.category_label or c.filter_key or "Reflection")
-            .split("•")[0]
-            .strip()
-            .lower()
+        matching_ids = [
+            clip_id
+            for clip_id, cat_label, fkey in filtered_qs.values_list(
+                "id", "category_label", "filter_key"
+            )
+            if (cat_label or fkey or "Reflection").split("•")[0].strip().lower()
             == clean_topic.lower()
         ]
-        total_filtered_count = len(matching_clips)
-        page_clips = matching_clips[safe_offset : safe_offset + safe_limit]
+        total_filtered_count = len(matching_ids)
+        page_ids = matching_ids[safe_offset : safe_offset + safe_limit]
+        page_clips = list(filtered_qs.filter(id__in=page_ids))
     else:
         total_filtered_count = filtered_qs.count()
         page_clips = list(filtered_qs[safe_offset : safe_offset + safe_limit])
@@ -1820,6 +1848,35 @@ def get_public_creator_profile(
     )
 
 
+def _is_trusted_avatar_url(url: str) -> bool:
+    """Only our own storage/CDN and Google's avatar host may be fetched server-side."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host:
+        return False
+    if host.endswith(".googleusercontent.com"):
+        return True
+    trusted = {
+        urlparse(configured if "//" in configured else f"//{configured}").hostname
+        for configured in (
+            getattr(settings, "AWS_S3_CUSTOM_DOMAIN", None) or "",
+            getattr(settings, "BARAKAH_CDN_BASE_URL", ""),
+            getattr(settings, "AWS_S3_ENDPOINT_URL", None) or "",
+        )
+        if configured
+    }
+    bucket = getattr(settings, "AWS_STORAGE_BUCKET_NAME", "")
+    if bucket:
+        region = getattr(settings, "AWS_S3_REGION_NAME", "us-east-1")
+        trusted |= {f"{bucket}.s3.amazonaws.com", f"{bucket}.s3.{region}.amazonaws.com"}
+    return host in trusted
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 @profiles_router.get("/creators/{username}/og-avatar.jpg")
 @rate_limit("creator_og_avatar", limit=180, window_seconds=60)
 def get_creator_og_avatar(request: HttpRequest, username: str):
@@ -1827,8 +1884,6 @@ def get_creator_og_avatar(request: HttpRequest, username: str):
     Returns a clean 360x360 square JPEG version of the creator's profile avatar
     for Open Graph / social profile link cards (converting WebP/PNG/relative media cleanly).
     """
-    import urllib.request
-    from django.core.files.storage import default_storage
     from apps.moderation.media import convert_image_bytes_to_jpeg
 
     clean_username = username.strip().lstrip("@").lower()
@@ -1842,17 +1897,19 @@ def get_creator_og_avatar(request: HttpRequest, username: str):
 
     raw_bytes: bytes | None = None
     try:
-        if raw_avatar.startswith("http://") or raw_avatar.startswith("https://"):
-            req = urllib.request.Request(
-                raw_avatar, headers={"User-Agent": "BarakahPreviewBot/1.0"}
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                raw_bytes = resp.read(5_000_000)
-        elif raw_avatar.startswith("/media/"):
-            rel_key = raw_avatar[len("/media/") :].lstrip("/")
+        parsed = urlparse(raw_avatar)
+        if parsed.netloc == request.get_host() and parsed.path.startswith("/media/"):
+            # Locally stored avatar: read it from storage, never over the network
+            rel_key = parsed.path[len("/media/") :].lstrip("/")
             if rel_key and default_storage.exists(rel_key):
                 with default_storage.open(rel_key, "rb") as fh:
                     raw_bytes = fh.read(5_000_000)
+        elif _is_trusted_avatar_url(raw_avatar):
+            req = urllib.request.Request(
+                raw_avatar, headers={"User-Agent": "BarakahPreviewBot/1.0"}
+            )
+            with urllib.request.build_opener(_NoRedirect).open(req, timeout=5) as resp:
+                raw_bytes = resp.read(5_000_000)
     except Exception:
         raw_bytes = None
 

@@ -31,6 +31,9 @@ from apps.accounts.auth import (  # noqa: E402
     decode_user_from_token,
     verify_ws_ticket_stateless,
 )
+from apps.common import background  # noqa: E402
+from apps.common.asgi_limits import limit_request_body  # noqa: E402
+from apps.moderation.recovery import recover_interrupted_jobs  # noqa: E402
 from apps.common.realtime import (  # noqa: E402
     get_events_since,
     subscribe_async_queue,
@@ -169,10 +172,27 @@ async def websocket_interactions_handler(scope, receive, send):
         unsubscribe_async_queue(subscription)
 
 
+async def _lifespan(receive, send):
+    while True:
+        message = await receive()
+        if message["type"] == "lifespan.startup":
+            background.submit("media", recover_interrupted_jobs)
+            await send({"type": "lifespan.startup.complete"})
+        elif message["type"] == "lifespan.shutdown":
+            await send({"type": "lifespan.shutdown.complete"})
+            return
+
+
+limited_django_app = limit_request_body(django_asgi_app)
+
+
 async def application(scope, receive, send):
+    if scope["type"] == "lifespan":
+        await _lifespan(receive, send)
+        return
     if scope["type"] == "websocket" and scope.get("path", "").startswith(
         "/ws/interactions"
     ):
         await websocket_interactions_handler(scope, receive, send)
         return
-    await django_asgi_app(scope, receive, send)
+    await limited_django_app(scope, receive, send)

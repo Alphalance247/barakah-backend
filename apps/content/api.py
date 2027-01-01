@@ -31,10 +31,12 @@ from apps.common.validators import (
     clean_avatar_url,
     parse_uuid_or_none,
     validate_uploaded_media,
+    SAFE_CONTENT_TYPES,
 )
 from apps.feed.api import slugify_scholar_name
 from apps.feed.schemas import FeedClipSchema
 from apps.interactions.models import ClipLike, ClipReshare, Collection, SavedClip
+from apps.moderation.appeals import appeal_block_reason
 from apps.moderation.feedback import (
     build_progress_steps,
     build_rejection_feedback,
@@ -206,15 +208,14 @@ def upload_clip_media(request: HttpRequest, file: UploadedFile = File(...)):
             field_errors={"file": msg},
         ) from exc
 
+    mime = SAFE_CONTENT_TYPES[canonical_ext]
+    file.content_type = mime  # S3 stores whatever type the file object carries
     saved_key = save_to_quarantine(user.id, file, canonical_ext)
-    mime = getattr(file, "content_type", "") or (
-        "video/mp4" if media_kind == "video" else "image/jpeg"
-    )
     upload = UploadedMedia.objects.create(
         owner=user,
         storage_key=saved_key,
         media_type=media_kind,
-        mime=mime[:100],
+        mime=mime,
         size_bytes=int(getattr(file, "size", 0) or 0),
         status=UploadedMedia.Status.UPLOADED,
     )
@@ -554,18 +555,13 @@ def submit_clip_appeal(request: HttpRequest, clip_id: str, payload: AppealInput)
             message="Only final decisions can be appealed.",
         )
 
-    if (clip.rejection_code or "").upper() in ("DUPLICATE_REJECTED", "TECHNICAL"):
+    blocked = appeal_block_reason(clip, timezone.now())
+    if blocked:
+        code, message = blocked
         raise StructuredAPIError(
-            status_code=400,
-            code="APPEAL_NOT_ELIGIBLE",
-            message="This rejection reason is not eligible for a second review.",
-        )
-
-    if Appeal.objects.filter(clip=clip).exists():
-        raise StructuredAPIError(
-            status_code=409,
-            code="ALREADY_APPEALED",
-            message="You have already requested a second review for this submission.",
+            status_code=409 if code == "ALREADY_APPEALED" else 400,
+            code=code,
+            message=message,
         )
 
     last_done_task = (

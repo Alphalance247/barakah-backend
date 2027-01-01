@@ -233,6 +233,7 @@ class Clip(TimeStampedUUIDModel):
     rejection_at_ms = models.PositiveIntegerField(null=True, blank=True)
     rejection_note = models.CharField(max_length=200, blank=True, default="")
     rejection_final = models.BooleanField(default=False)
+    rejection_final_at = models.DateTimeField(null=True, blank=True)
     rejection_reason = models.TextField(blank=True, default="")
     verified_at = models.DateTimeField(null=True, blank=True)
     published_at = models.DateTimeField(null=True, blank=True)

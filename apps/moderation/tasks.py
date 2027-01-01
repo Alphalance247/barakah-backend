@@ -7,13 +7,12 @@ NEVER calls `reject()` directly (R-1: machine rejections are strictly proposals 
 """
 import logging
 import re
-import threading
 import time
 
 from django.conf import settings
-from django.db import close_old_connections
 from django.utils import timezone
 
+from apps.common import background
 from apps.common.validators import contains_profanity
 from apps.content.models import Clip, ClipUploadAttachment
 from apps.moderation.ai.client import AiResult, SubmissionText, classify, classify_text_only
@@ -213,6 +212,17 @@ def verify_submission(clip_id: str) -> ModerationRun | None:
                 "has_audio": bool(prepared.audio),
                 "fallback_video": bool(prepared.fallback_video_bytes),
             }
+            # Never ask the model to approve a video it cannot see or hear
+            if prepared.kind == "video" and (
+                not (prepared.frames or prepared.fallback_video_bytes) or prepared.audio_missing
+            ):
+                note = "Could not extract the video or audio for automated checks."
+                stage_log["S5"]["error"] = note
+                set_step(clip, "finalising")
+                send_to_review(clip, kind=ReviewTask.Kind.UNCERTAIN, reviewer_note=note)
+                _finish_run(run, ModerationRun.Outcome.HUMAN_REVIEW, "", stage_log, t0)
+                return run
+
             ai_result = classify(prepared, sub_text, escalate=False)
 
         decision = decide(
@@ -340,7 +350,7 @@ def _finish_run(
 
 def enqueue_verification(clip_id: str) -> None:
     """
-    Dispatches `verify_submission(clip_id)` asynchronously in a background daemon thread
+    Dispatches `verify_submission(clip_id)` asynchronously on the bounded background queue
     (or inline when `MODERATION_SYNC_MODE=True` in tests) so HTTP submit returns immediately
     and the frontend shows live step-by-step progress (R-2).
     """
@@ -348,16 +358,4 @@ def enqueue_verification(clip_id: str) -> None:
         verify_submission(str(clip_id))
         return
 
-    def _runner():
-        close_old_connections()
-        try:
-            verify_submission(str(clip_id))
-        finally:
-            close_old_connections()
-
-    thread = threading.Thread(
-        target=_runner,
-        name=f"barakah-verify-{str(clip_id)[:8]}",
-        daemon=True,
-    )
-    thread.start()
+    background.submit("media", verify_submission, str(clip_id))

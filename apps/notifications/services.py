@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import logging
-import threading
 from typing import Iterable
 
 from django.conf import settings
@@ -21,6 +20,7 @@ from django.db import connections
 from django.utils import timezone
 
 from apps.accounts.models import CreatorFollow
+from apps.common import background
 from .models import PushSubscription
 
 logger = logging.getLogger(__name__)
@@ -183,12 +183,7 @@ def enqueue_push_to_users(
         finally:
             connections.close_all()
 
-    thread = threading.Thread(
-        target=_worker,
-        name="barakah-webpush",
-        daemon=True,
-    )
-    thread.start()
+    background.submit("push", _worker)
 
 
 def notify_clip_published(clip) -> None:

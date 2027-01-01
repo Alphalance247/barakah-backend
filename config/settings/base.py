@@ -48,6 +48,7 @@ INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "corsheaders.middleware.CorsMiddleware",
+    "apps.common.middleware.ApiOriginCheckMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -151,6 +152,9 @@ TRUSTED_PROXY_IPS = [
     for ip in os.getenv("TRUSTED_PROXY_IPS", "").split(",")
     if ip.strip()
 ]
+
+# Concurrent verification / HLS jobs (each may hold a video in memory and run ffmpeg)
+BARAKAH_MEDIA_WORKERS = int(os.getenv("BARAKAH_MEDIA_WORKERS", "2"))
 
 # Barakah Domain Constants (3-minute / 180s maximum video duration with auto-trim)
 BARAKAH_MAX_CLIP_DURATION_SECONDS = 180
@@ -269,6 +273,8 @@ ALLOW_FREE_TIER_WITH_REAL_DATA = os.getenv(
     "ALLOW_FREE_TIER_WITH_REAL_DATA", "False"
 ).lower() in ("true", "1", "yes")
 MODERATION_PROMPT_VERSION = os.getenv("MODERATION_PROMPT_VERSION", "v3").strip() or "v3"
+# Days an uploader has to appeal a final rejection; the file is kept that long
+MODERATION_APPEAL_WINDOW_DAYS = int(os.getenv("MODERATION_APPEAL_WINDOW_DAYS", "14"))
 MODERATION_SYNC_MODE = os.getenv("MODERATION_SYNC_MODE", "False").lower() in (
     "true",
     "1",
@@ -277,7 +283,11 @@ MODERATION_SYNC_MODE = os.getenv("MODERATION_SYNC_MODE", "False").lower() in (
 
 # Private Quarantine Storage (never publicly served; moves to public S3/CloudFront only on APPROVE)
 QUARANTINE_ROOT = BASE_DIR / "private_quarantine"
-AWS_S3_QUARANTINE_ENABLED = os.getenv("AWS_S3_QUARANTINE_ENABLED", "False").lower() in (
+# Production containers have ephemeral disks, so quarantine defaults to S3 there
+_quarantine_default = str(
+    os.getenv("DJANGO_SETTINGS_MODULE", "").endswith("production") and S3_STORAGE_ENABLED
+)
+AWS_S3_QUARANTINE_ENABLED = os.getenv("AWS_S3_QUARANTINE_ENABLED", _quarantine_default).lower() in (
     "true",
     "1",
     "yes",
