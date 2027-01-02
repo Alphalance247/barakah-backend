@@ -26,7 +26,7 @@ from .models import PushSubscription
 logger = logging.getLogger(__name__)
 
 MAX_CONSECUTIVE_FAILURES = 5
-DEFAULT_ICON = "/icons/icon-192.png?v=4"
+DEFAULT_ICON = "/icons/icon-192.png?v=5"
 
 
 def is_push_configured() -> bool:

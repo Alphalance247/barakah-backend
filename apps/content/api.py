@@ -755,7 +755,7 @@ def get_clip_share_preview(request: HttpRequest, response: HttpResponse, clip_id
         (creator.full_name or "").strip()
         or (creator.username or "").strip()
         or (clip.scholar_name or "").strip()
-        or "Barakah Member"
+        or "Verinoor Member"
     )
     topic_label = (
         (clip.topic_tags[0] if isinstance(clip.topic_tags, list) and clip.topic_tags else "")
@@ -781,6 +781,8 @@ def get_clip_share_preview(request: HttpRequest, response: HttpResponse, clip_id
         poster_url=poster_url,
         thumbnail_url=thumbnail_url,
         image_src=image_src,
+        video_url="" if is_image_post else resolve_cdn_video_url(raw_video),
+        views_count=int(clip.views_count or 0),
         likes_count=int(clip.likes_count or 0),
         saves_count=int(clip.saves_count or 0),
         created_at_iso=clip.created_at.isoformat() if clip.created_at else "",

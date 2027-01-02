@@ -158,6 +158,8 @@ class ClipSharePreviewSchema(Schema):
     poster_url: str = ""
     thumbnail_url: str = ""
     image_src: str = ""
+    video_url: str = ""
+    views_count: int = 0
     likes_count: int = 0
     saves_count: int = 0
     created_at_iso: str = ""
