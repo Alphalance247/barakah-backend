@@ -710,14 +710,15 @@ class ModerationEndToEndTests(TestCase):
         self.assertEqual(norm.width, 1920)
         self.assertEqual(norm.height, 1280)
 
-    def test_v4_prompt_calibration_and_s4_text_filters(self):
+    def test_v5_prompt_calibration_and_s4_text_filters(self):
         from django.conf import settings
         from apps.moderation.ai.client import _load_system_prompt
         from apps.moderation.tasks import _check_text_s4
 
-        self.assertEqual(settings.MODERATION_PROMPT_VERSION, "v4")
-        prompt_text = _load_system_prompt("v4").lower()
+        self.assertEqual(settings.MODERATION_PROMPT_VERSION, "v5")
+        prompt_text = _load_system_prompt("v5").lower()
         self.assertIn("soft background sound", prompt_text)
+        self.assertIn("baseless takfir", prompt_text)
         self.assertIn("generic secular motivational", prompt_text)
         self.assertIn("non-islamic image", prompt_text)
         self.assertIn("sadaqah jariyah", prompt_text)
