@@ -28,21 +28,21 @@ from apps.accounts.models import User
 
 MAX_CAROUSEL_IMAGES = 10
 
-DEFAULT_DAILY_POST_LIMIT = 5
+DEFAULT_DAILY_POST_LIMIT = 30
 
 DAILY_POST_LIMITS: dict[str, int] = {
-    User.TrustLevel.RESTRICTED: 3,
-    User.TrustLevel.NEW: 5,
-    User.TrustLevel.TRUSTED: 10,
+    User.TrustLevel.RESTRICTED: 10,
+    User.TrustLevel.NEW: 30,
+    User.TrustLevel.TRUSTED: 30,
     User.TrustLevel.SUSPENDED: 0,
 }
 
-DEFAULT_DAILY_UPLOAD_LIMIT = 70
+DEFAULT_DAILY_UPLOAD_LIMIT = 320
 
 DAILY_UPLOAD_LIMITS: dict[str, int] = {
-    User.TrustLevel.RESTRICTED: 45,   # 3 posts x 10 images + headroom
-    User.TrustLevel.NEW: 70,          # 5 posts x 10 images + headroom
-    User.TrustLevel.TRUSTED: 120,     # 10 posts x 10 images + headroom
+    User.TrustLevel.RESTRICTED: 120,  # 10 posts x 10 images + headroom
+    User.TrustLevel.NEW: 320,         # 30 posts x 10 images + headroom
+    User.TrustLevel.TRUSTED: 350,     # 30 posts x 10 images + headroom
     User.TrustLevel.SUSPENDED: 0,
 }
 

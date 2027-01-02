@@ -243,9 +243,9 @@ class ModerationEndToEndTests(TestCase):
         from apps.moderation.trust import get_daily_post_limit
 
         expected = {
-            User.TrustLevel.RESTRICTED: 3,
-            User.TrustLevel.NEW: 5,
-            User.TrustLevel.TRUSTED: 10,
+            User.TrustLevel.RESTRICTED: 10,
+            User.TrustLevel.NEW: 30,
+            User.TrustLevel.TRUSTED: 30,
             User.TrustLevel.SUSPENDED: 0,
         }
         for level, limit in expected.items():

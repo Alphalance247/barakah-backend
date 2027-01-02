@@ -157,7 +157,7 @@ def _apply_library_filters_and_sort(
 
 
 @content_router.post("/upload-media")
-@rate_limit("content_upload_media", limit=20, window_seconds=60)
+@rate_limit("content_upload_media", limit=60, window_seconds=60)
 def upload_clip_media(request: HttpRequest, file: UploadedFile = File(...)):
     """
     Protected Multipart Endpoint:
@@ -269,7 +269,7 @@ def discard_uploads(request: HttpRequest, payload: DiscardUploadsInput):
 
 
 @content_router.post("/submit", response=SubmitClipOutput)
-@rate_limit("content_submit", limit=15, window_seconds=60)
+@rate_limit("content_submit", limit=40, window_seconds=60)
 def submit_clip_for_verification(request: HttpRequest, payload: SubmitClipInput):
     """
     Protected Endpoint: Attaches caller-owned quarantined `upload_ids` to a new `Clip`
